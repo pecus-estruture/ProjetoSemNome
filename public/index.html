@@ -409,15 +409,30 @@
         }
       }
 
+      const wait = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+
+      async function waitForSearch(jobId) {
+        for (let attempt = 0; attempt < 240; attempt += 1) {
+          const response = await fetch(`/api/buscar/status/${encodeURIComponent(jobId)}`);
+          const data = await response.json();
+          if (!response.ok || !data.ok) throw new Error(data.error || 'Não foi possível consultar o andamento da pesquisa.');
+          if (data.status === 'completed') return data.result;
+          button.textContent = data.status === 'queued' ? 'Aguardando pesquisa…' : 'Consultando PNCP…';
+          await wait(1500);
+        }
+        throw new Error('A pesquisa excedeu o tempo esperado. Consulte novamente em alguns instantes.');
+      }
+
       form.addEventListener('submit', async event => {
         event.preventDefault();
         button.disabled = true;
         button.textContent = 'Pesquisando…';
         try {
           const payload = Object.fromEntries(new FormData(form).entries());
-          const response = await fetch('/api/buscar', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-          const data = await response.json();
-          if (!response.ok || !data.ok) throw new Error(data.error || 'Não foi possível concluir a pesquisa.');
+          const response = await fetch('/api/buscar/async', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+          const accepted = await response.json();
+          if (!response.ok || !accepted.ok) throw new Error(accepted.error || 'Não foi possível iniciar a pesquisa.');
+          const data = await waitForSearch(accepted.jobId);
           renderLeads(data.leads || []);
           updateCoverageMetric(data.filtros || payload);
           document.querySelector('#metricUpdated').textContent = 'Agora';
