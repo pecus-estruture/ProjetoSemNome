@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,7 +15,14 @@ const env = (primary, ...aliases) => {
   return "";
 };
 
-const PORT = Number(process.env.PORT || 3000);
+function envNumber(name, fallback, minimum = 0) {
+  const raw = process.env[name];
+  if (raw === undefined || String(raw).trim() === "") return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? Math.max(minimum, parsed) : fallback;
+}
+
+const PORT = Math.min(65535, envNumber("PORT", 3000, 1));
 const PNCP_API_BASE_URL = (env("PNCP_API_BASE_URL", "PNCP_API_URL") || "https://pncp.gov.br/api/consulta").replace(/\/+$/, "");
 const PNCP_DATA_API_BASE_URL = (env("PNCP_DATA_API_BASE_URL", "PNCP_API_DATA_BASE_URL") || `${new URL(PNCP_API_BASE_URL).origin}/api/pncp/v1`).replace(/\/+$/, "");
 const NVIDIA_API_URL = env("NVIDIA_API_URL", "NVIDIA_API_BASE_URL") || "https://integrate.api.nvidia.com/v1/chat/completions";
@@ -24,27 +32,39 @@ const GOOGLE_SHEETS_WEBHOOK_URL = env("GOOGLE_SHEETS_WEBHOOK_URL", "GOOGLE_SHEET
 const TELEGRAM_API_BASE_URL = (env("TELEGRAM_API_BASE_URL", "TELEGRAM_API_URL") || "https://api.telegram.org").replace(/\/+$/, "");
 const TELEGRAM_BOT_TOKEN = env("TELEGRAM_BOT_TOKEN");
 const TELEGRAM_CHAT_ID = env("TELEGRAM_CHAT_ID");
-const MAX_LEADS = Math.max(1, Number(process.env.MAX_LEADS || 200));
-const MAX_CONTRATACOES = Math.max(1, Number(process.env.PNCP_MAX_CONTRATACOES || 300));
-const MAX_SEARCH_DAYS = Math.max(31, Number(process.env.MAX_SEARCH_DAYS || 730));
+const CRON_SECRET = env("CRON_SECRET");
+const MAX_LEADS = envNumber("MAX_LEADS", 200, 1);
+const MAX_CONTRATACOES = envNumber("PNCP_MAX_CONTRATACOES", 300, 1);
+const PNCP_MAX_DETAIL_CONTRATACOES = envNumber("PNCP_MAX_DETAIL_CONTRATACOES", 60, 1);
+const MAX_SEARCH_DAYS = envNumber("MAX_SEARCH_DAYS", 730, 31);
 const PNCP_DATE_WINDOW_DAYS = 31;
-const PNCP_UPDATE_MAX_PAGES = Math.max(1, Number(process.env.PNCP_UPDATE_MAX_PAGES || 20));
-const PNCP_REQUEST_TIMEOUT_MS = Math.max(30000, Number(process.env.PNCP_REQUEST_TIMEOUT_MS || 90000));
+const PNCP_UPDATE_MAX_PAGES = envNumber("PNCP_UPDATE_MAX_PAGES", 20, 1);
+const PNCP_REQUEST_TIMEOUT_MS = envNumber("PNCP_REQUEST_TIMEOUT_MS", 90000, 30000);
 const PNCP_PUBLICATION_FALLBACK = env("PNCP_PUBLICATION_FALLBACK") !== "false";
-const PNCP_UPDATE_FALLBACK_TIMEOUT_MS = Math.max(10000, Number(process.env.PNCP_UPDATE_FALLBACK_TIMEOUT_MS || 15000));
-const PNCP_PUBLICATION_TIMEOUT_MS = Math.max(15000, Number(process.env.PNCP_PUBLICATION_TIMEOUT_MS || 30000));
-const PNCP_DATA_REQUEST_TIMEOUT_MS = Math.max(10000, Number(process.env.PNCP_DATA_REQUEST_TIMEOUT_MS || 20000));
-const PNCP_MIN_INTERVAL_MS = Math.max(0, Number(process.env.PNCP_MIN_INTERVAL_MS || 250));
-const PNCP_RATE_LIMIT_COOLDOWN_MS = Math.max(1000, Number(process.env.PNCP_RATE_LIMIT_COOLDOWN_MS || 10000));
+const PNCP_UPDATE_FALLBACK_TIMEOUT_MS = envNumber("PNCP_UPDATE_FALLBACK_TIMEOUT_MS", 15000, 10000);
+const PNCP_PUBLICATION_TIMEOUT_MS = envNumber("PNCP_PUBLICATION_TIMEOUT_MS", 30000, 15000);
+const PNCP_DATA_REQUEST_TIMEOUT_MS = envNumber("PNCP_DATA_REQUEST_TIMEOUT_MS", 20000, 10000);
+const PNCP_MIN_INTERVAL_MS = envNumber("PNCP_MIN_INTERVAL_MS", 250, 0);
+const PNCP_RATE_LIMIT_COOLDOWN_MS = envNumber("PNCP_RATE_LIMIT_COOLDOWN_MS", 10000, 1000);
+const PNCP_MAX_IN_FLIGHT = envNumber("PNCP_MAX_IN_FLIGHT", 2, 1);
+const PNCP_CACHE_TTL_MS = envNumber("PNCP_CACHE_TTL_MS", 600000, 0);
 const PNCP_PRIMARY_SOURCE = env("PNCP_PRIMARY_SOURCE") === "atualizacao" ? "atualizacao" : "publicacao";
-const PNCP_MAX_FAILED_WINDOWS = Math.max(1, Number(process.env.PNCP_MAX_FAILED_WINDOWS || 2));
+const PNCP_MAX_FAILED_WINDOWS = envNumber("PNCP_MAX_FAILED_WINDOWS", 2, 1);
+const MAX_ACTIVE_SEARCHES = envNumber("MAX_ACTIVE_SEARCHES", 1, 1);
+const NVIDIA_CONCURRENCY = envNumber("NVIDIA_CONCURRENCY", 2, 1);
+const SEARCH_JOB_TTL_MS = envNumber("SEARCH_JOB_TTL_MS", 3600000, 60000);
 const PNCP_MODALIDADE_PREGAO_ELETRONICO = 6;
 const IBGE_API_BASE_URL = (env("IBGE_API_BASE_URL") || "https://servicodados.ibge.gov.br/api/v1/localidades/estados").replace(/\/+$/, "");
 const municipalityCache = new Map();
 let pncpNextRequestAt = 0;
 let pncpRateLimitUntil = 0;
-let pncpRequestGate = Promise.resolve();
+let pncpReservedSlots = 0;
+const pncpWaiters = [];
 let nvidiaSkippedLogged = false;
+let activeSearches = 0;
+const pncpCache = new Map();
+const nvidiaSummaryCache = new Map();
+const searchJobs = new Map();
 
 app.use(express.json({ limit: "1mb" }));
 app.use(express.static(path.join(__dirname, "public")));
@@ -191,6 +211,9 @@ async function request(url, options = {}, timeoutMs = 30000) {
     if (error.name === "AbortError") {
       throw httpError(`Tempo esgotado ao consultar ${safeUrlForLog(url)}.`, 504);
     }
+    if (error.name === "TypeError" && !error.status) {
+      throw httpError(`Falha de rede ao consultar ${safeUrlForLog(url)}.`, 502);
+    }
     throw error;
   } finally {
     clearTimeout(timeout);
@@ -216,15 +239,41 @@ async function requestWithRetry(url, options = {}, timeoutMs = 30000, attempts =
   throw lastError;
 }
 
-async function pncpRequest(url, { timeoutMs = PNCP_REQUEST_TIMEOUT_MS, attempts = 2 } = {}) {
-  let releaseGate;
-  const previousRequest = pncpRequestGate;
-  pncpRequestGate = new Promise((resolve) => { releaseGate = resolve; });
-  await previousRequest;
+function cacheGet(cache, key) {
+  const entry = cache.get(key);
+  if (!entry) return undefined;
+  if (entry.expiresAt <= Date.now()) {
+    cache.delete(key);
+    return undefined;
+  }
+  return entry.value;
+}
 
+function cacheSet(cache, key, value, ttlMs = PNCP_CACHE_TTL_MS) {
+  if (ttlMs <= 0) return value;
+  cache.set(key, { value, expiresAt: Date.now() + ttlMs });
+  return value;
+}
+
+function wakeNextPncpWaiter() {
+  pncpWaiters.shift()?.();
+}
+
+async function reservePncpSlot() {
+  while (pncpReservedSlots >= PNCP_MAX_IN_FLIGHT) {
+    await new Promise((resolve) => pncpWaiters.push(resolve));
+  }
+
+  pncpReservedSlots += 1;
+  const startAt = Math.max(Date.now(), pncpNextRequestAt, pncpRateLimitUntil);
+  pncpNextRequestAt = startAt + PNCP_MIN_INTERVAL_MS;
+  const waitMs = startAt - Date.now();
+  if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+}
+
+async function pncpRequest(url, { timeoutMs = PNCP_REQUEST_TIMEOUT_MS, attempts = 2 } = {}) {
+  await reservePncpSlot();
   try {
-    const waitMs = Math.max(pncpNextRequestAt, pncpRateLimitUntil) - Date.now();
-    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
     return await requestWithRetry(url, {}, timeoutMs, attempts);
   } catch (error) {
     if (error.status === 429) {
@@ -232,22 +281,9 @@ async function pncpRequest(url, { timeoutMs = PNCP_REQUEST_TIMEOUT_MS, attempts 
     }
     throw error;
   } finally {
-    pncpNextRequestAt = Date.now() + PNCP_MIN_INTERVAL_MS;
-    releaseGate();
+    pncpReservedSlots = Math.max(0, pncpReservedSlots - 1);
+    wakeNextPncpWaiter();
   }
-}
-
-async function settleWithin(promise, timeoutMs) {
-  let timer;
-  const wrapped = promise
-    .then((value) => ({ status: "fulfilled", value }))
-    .catch((reason) => ({ status: "rejected", reason }));
-  const timeout = new Promise((resolve) => {
-    timer = setTimeout(() => resolve({ status: "timedout" }), timeoutMs);
-  });
-  const result = await Promise.race([wrapped, timeout]);
-  clearTimeout(timer);
-  return result;
 }
 
 function asList(payload, preferredKeys = []) {
@@ -317,6 +353,26 @@ function powerCode(value) {
   if (/^(l|legislativo)$/.test(normalized)) return "L";
   if (/^(j|judiciario|judiciário)$/.test(normalized)) return "J";
   return "";
+}
+
+function matchesPowerFilter(contract, filter) {
+  if (!hasFilterValue(filter)) return true;
+  const normalizedFilter = normalizeText(filter);
+  const orgao = contract?.orgaoEntidade || contract?.orgao || {};
+  const officialId = normalizeText(firstValue(orgao, ["poderId", "poder"]));
+  const officialName = normalizeText(firstValue(orgao, ["poderNome", "nomePoder"]));
+  const officialText = `${officialId} ${officialName}`;
+  const aliases = {
+    executivo: ["e", "executivo"],
+    legislativo: ["l", "legislativo"],
+    judiciario: ["j", "judiciario"],
+    "ministerio publico": ["ministerio publico", "mp"],
+    defensoria: ["defensoria"],
+    "tribunal de contas": ["tribunal de contas", "tce", "tcu", "tcm"]
+  };
+  const accepted = aliases[normalizedFilter] || [normalizedFilter];
+  const code = powerCode(normalizedFilter);
+  return (code && officialPower(contract) === code) || accepted.some((value) => value.length > 2 && officialText.includes(value));
 }
 
 function officialSphere(contract) {
@@ -431,36 +487,46 @@ async function fetchPaginated(pathname, params, { pageSize = 50, maxPages = 10, 
 
 async function fetchItems(identity, contract) {
   if (Array.isArray(contract?.itens)) return contract.itens;
+  const cacheKey = `items:${identity.cnpj}:${identity.ano}:${identity.sequencial}`;
+  const cached = cacheGet(pncpCache, cacheKey);
+  if (cached !== undefined) return cached;
   const params = {};
-  return fetchPaginated(`/orgaos/${identity.cnpj}/compras/${identity.ano}/${identity.sequencial}/itens`, params, {
+  const items = await fetchPaginated(`/orgaos/${identity.cnpj}/compras/${identity.ano}/${identity.sequencial}/itens`, params, {
     pageSize: 50,
     maxPages: 20,
     maxItems: 2000,
     baseUrl: PNCP_DATA_API_BASE_URL,
     timeoutMs: PNCP_DATA_REQUEST_TIMEOUT_MS
   });
+  return cacheSet(pncpCache, cacheKey, items);
 }
 
 async function fetchResults(identity, item) {
   if (Array.isArray(item?.resultados)) return item.resultados;
   const numeroItem = firstValue(item, ["numeroItem", "itemNumero", "numero"]);
   if (!numeroItem) return [];
+  const cacheKey = `results:${identity.cnpj}:${identity.ano}:${identity.sequencial}:${numeroItem}`;
+  const cached = cacheGet(pncpCache, cacheKey);
+  if (cached !== undefined) return cached;
   const url = makeUrl(
     PNCP_DATA_API_BASE_URL,
     `/orgaos/${identity.cnpj}/compras/${identity.ano}/${identity.sequencial}/itens/${numeroItem}/resultados`
   );
   const { body } = await pncpRequest(url, { timeoutMs: PNCP_DATA_REQUEST_TIMEOUT_MS });
-  return asList(body, ["listaResultados", "resultados"]);
+  return cacheSet(pncpCache, cacheKey, asList(body, ["listaResultados", "resultados"]));
 }
 
 async function fetchHistory(identity) {
+  const cacheKey = `history:${identity.cnpj}:${identity.ano}:${identity.sequencial}`;
+  const cached = cacheGet(pncpCache, cacheKey);
+  if (cached !== undefined) return cached;
   try {
     const url = makeUrl(PNCP_DATA_API_BASE_URL, `/orgaos/${identity.cnpj}/compras/${identity.ano}/${identity.sequencial}/historico`);
     const { body } = await pncpRequest(url, { timeoutMs: PNCP_DATA_REQUEST_TIMEOUT_MS });
-    return asList(body, ["historico", "historicos", "logs"]);
+    return cacheSet(pncpCache, cacheKey, asList(body, ["historico", "historicos", "logs"]));
   } catch (error) {
     console.warn("Histórico PNCP indisponível:", error.message);
-    return [];
+    return cacheSet(pncpCache, cacheKey, []);
   }
 }
 
@@ -597,14 +663,18 @@ async function fetchContractsForWindow(filters, range) {
   const fallbackName = primaryName === "publicacao" ? "atualizacao" : "publicacao";
   const sourceResult = async (name) => {
     const source = sourceRequests[name];
-    const result = await settleWithin(fetchPaginated(source.pathname, source.params, {
-      pageSize: 50,
-      maxPages: PNCP_UPDATE_MAX_PAGES,
-      maxItems: MAX_CONTRATACOES,
-      timeoutMs: source.timeoutMs,
-      attempts: 1
-    }), source.timeoutMs);
-    return { name, source, result };
+    try {
+      const value = await fetchPaginated(source.pathname, source.params, {
+        pageSize: 50,
+        maxPages: PNCP_UPDATE_MAX_PAGES,
+        maxItems: MAX_CONTRATACOES,
+        timeoutMs: source.timeoutMs,
+        attempts: 1
+      });
+      return { name, source, result: { status: "fulfilled", value } };
+    } catch (reason) {
+      return { name, source, result: { status: "rejected", reason } };
+    }
   };
 
   // A publicação é mais adequada para pesquisas históricas. As fontes são
@@ -637,8 +707,10 @@ async function fetchContractsForWindow(filters, range) {
 }
 
 function sourceError(sourceResult) {
-  if (sourceResult.result.status === "timedout") return httpError(sourceResult.source.timeoutMessage, 504);
-  if (sourceResult.result.status === "rejected") return sourceResult.result.reason;
+  if (sourceResult.result.status === "rejected") {
+    if (sourceResult.result.reason?.status === 504) return httpError(sourceResult.source.timeoutMessage, 504);
+    return sourceResult.result.reason;
+  }
   return null;
 }
 
@@ -683,7 +755,7 @@ function contractMatchesFilters(contract, filters) {
   if (!matchesTextFilter(`${firstValue(unidade, ["nome", "nomeUnidade", "codigoUnidade", "codigoUnidadeAdministrativa"]) || ""}`, filters.unidade)) return false;
   if (!matchesTextFilter(municipio, filters.cidade || filters.codigoMunicipioIbge)) return false;
   if (hasFilterValue(filters.esfera) && sphereCode(filters.esfera) !== officialSphere(contract)) return false;
-  if (hasFilterValue(filters.poder) && powerCode(filters.poder) !== officialPower(contract)) return false;
+  if (!matchesPowerFilter(contract, filters.poder)) return false;
   if (!matchesTextFilter(fonte, filters.fonte)) return false;
   if (hasFilterValue(filters.emendaParlamentar) && booleanValue(filters.emendaParlamentar) !== emenda) return false;
   if (!matchesTextFilter(contractText, filters.normativoBase)) return false;
@@ -757,12 +829,16 @@ function purchaseHasResultOrIsFinished(contract) {
 }
 
 async function summarizeWithNvidia(lead) {
+  const cacheKey = normalizeText(`${lead.ocorrencia}|${lead.classificacao || ""}|${lead.objeto || ""}`);
+  const cachedSummary = cacheGet(nvidiaSummaryCache, cacheKey);
+  if (cachedSummary !== undefined) return cachedSummary;
+
   if (!NVIDIA_API_KEY) {
     if (!nvidiaSkippedLogged) {
       console.warn("[NVIDIA] resumo ignorado: NVIDIA_API_KEY não configurada; usando fallback local.");
       nvidiaSkippedLogged = true;
     }
-    return fallbackSummary(lead);
+    return cacheSet(nvidiaSummaryCache, cacheKey, fallbackSummary(lead));
   }
 
   const startedAt = Date.now();
@@ -798,15 +874,15 @@ async function summarizeWithNvidia(lead) {
     const content = body?.choices?.[0]?.message?.content;
     if (!content) {
       console.warn(`[NVIDIA] resposta sem conteúdo lead=${lead.id} status=${status} ms=${Date.now() - startedAt}; usando fallback local.`);
-      return fallbackSummary(lead);
+      return cacheSet(nvidiaSummaryCache, cacheKey, fallbackSummary(lead));
     }
     const summary = String(content).replace(/\s+/g, " ").trim().replace(/^[-•]\s*/, "");
     const normalizedSummary = summary.length > 260 ? `${summary.slice(0, 257).replace(/\s+\S*$/, "")}...` : summary;
     console.log(`[NVIDIA] resumo concluído lead=${lead.id} status=${status} ms=${Date.now() - startedAt}`);
-    return normalizedSummary;
+    return cacheSet(nvidiaSummaryCache, cacheKey, normalizedSummary);
   } catch (error) {
     console.warn(`[NVIDIA] falha lead=${lead.id} ms=${Date.now() - startedAt} status=${error.status || "na"}: ${error.message}; usando fallback local.`);
-    return fallbackSummary(lead);
+    return cacheSet(nvidiaSummaryCache, cacheKey, fallbackSummary(lead));
   }
 }
 
@@ -852,7 +928,7 @@ async function searchPncp(filters) {
 
   const eligibleContracts = [...uniqueContracts.values()]
     .filter((contract) => purchaseHasResultOrIsFinished(contract) && contractMatchesFilters(contract, filters))
-    .slice(0, MAX_CONTRATACOES);
+    .slice(0, Math.min(MAX_CONTRATACOES, PNCP_MAX_DETAIL_CONTRATACOES));
 
   const contractResults = await mapWithConcurrency(eligibleContracts, 3, async (contract) => {
     const identity = getContractIdentity(contract);
@@ -875,7 +951,8 @@ async function searchPncp(filters) {
 
       const losingRows = itemResults.flatMap(({ item, results }) => results.filter(isLosingResult).map((result) => ({ item, result })));
       if (!losingRows.length) return [];
-      const history = await fetchHistory(identity);
+      const needsHistory = losingRows.some(({ result }) => !resultStatus(result) && !resultClassification(result));
+      const history = needsHistory ? await fetchHistory(identity) : [];
       return losingRows.map(({ item, result }) => toLead(contract, identity, item, result, history));
     } catch (error) {
       console.warn(`Contratação ${identity.sequencial} indisponível:`, error.message);
@@ -941,6 +1018,133 @@ async function sendToTelegram(filters, leads) {
   return { sent: true, status, response: body };
 }
 
+function sameSecret(received, expected) {
+  const receivedBuffer = Buffer.from(String(received || ""));
+  const expectedBuffer = Buffer.from(String(expected || ""));
+  return receivedBuffer.length === expectedBuffer.length
+    && timingSafeEqual(receivedBuffer, expectedBuffer);
+}
+
+function requireCronSecret(req, res, next) {
+  if (!CRON_SECRET) return next();
+  const authorization = String(req.get("authorization") || "");
+  const received = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
+  if (!sameSecret(received, CRON_SECRET)) {
+    return res.status(401).json({ ok: false, error: "Autorização do cron inválida." });
+  }
+  return next();
+}
+
+function acquireSearchSlot(_req, res, next) {
+  if (activeSearches >= MAX_ACTIVE_SEARCHES) {
+    res.set("Retry-After", "15");
+    return res.status(429).json({ ok: false, error: "Já existe uma pesquisa em andamento. Aguarde a conclusão antes de tentar novamente." });
+  }
+
+  activeSearches += 1;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    activeSearches = Math.max(0, activeSearches - 1);
+  };
+  res.once("finish", release);
+  res.once("close", release);
+  return next();
+}
+
+function acquireAsyncSearchSlot(_req, res, next) {
+  if (activeSearches >= MAX_ACTIVE_SEARCHES) {
+    res.set("Retry-After", "15");
+    return res.status(429).json({ ok: false, error: "Já existe uma pesquisa em andamento. Aguarde a conclusão antes de tentar novamente." });
+  }
+  activeSearches += 1;
+  return next();
+}
+
+async function executeSearch(filters) {
+  const rawLeads = await searchPncp(filters);
+  const leads = await mapWithConcurrency(rawLeads, NVIDIA_CONCURRENCY, async (lead) => ({
+    ...lead,
+    resumoIA: await summarizeWithNvidia(lead)
+  }));
+
+  const [sheetsResult, telegramResult] = await Promise.allSettled([
+    sendToGoogleSheets(filters, leads),
+    sendToTelegram(filters, leads)
+  ]);
+
+  const integration = {
+    sheets: sheetsResult.status === "fulfilled" ? sheetsResult.value : { sent: false, error: sheetsResult.reason.message },
+    telegram: telegramResult.status === "fulfilled" ? telegramResult.value : { sent: false, error: telegramResult.reason.message }
+  };
+
+  return { ok: true, filtros: filters, total: leads.length, leads, integracoes: integration };
+}
+
+async function handleSearch(req, res, next) {
+  try {
+    const filters = validateSearchInput(req.body);
+    return res.json(await executeSearch(filters));
+  } catch (error) {
+    return next(error);
+  }
+}
+
+async function handleAsyncSearch(req, res, next) {
+  try {
+    const filters = validateSearchInput(req.body);
+    const jobId = randomUUID();
+    const job = {
+      id: jobId,
+      status: "queued",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      result: null,
+      error: null
+    };
+    searchJobs.set(jobId, job);
+
+    void (async () => {
+      job.status = "running";
+      job.updatedAt = new Date().toISOString();
+      try {
+        job.result = await executeSearch(filters);
+        job.status = "completed";
+      } catch (error) {
+        job.error = { status: error.status || 500, message: error.message || "Erro interno do servidor." };
+        job.status = "failed";
+      } finally {
+        job.updatedAt = new Date().toISOString();
+        activeSearches = Math.max(0, activeSearches - 1);
+        const cleanup = setTimeout(() => searchJobs.delete(jobId), SEARCH_JOB_TTL_MS);
+        cleanup.unref?.();
+      }
+    })();
+
+    return res.status(202).json({ ok: true, jobId, status: job.status });
+  } catch (error) {
+    activeSearches = Math.max(0, activeSearches - 1);
+    return next(error);
+  }
+}
+
+function getSearchJob(req, res) {
+  const job = searchJobs.get(String(req.params.jobId || ""));
+  if (!job) return res.status(404).json({ ok: false, error: "Pesquisa não encontrada ou já expirada." });
+  if (job.status === "failed") {
+    return res.status(job.error?.status || 500).json({ ok: false, status: job.status, error: job.error?.message || "Pesquisa não concluída." });
+  }
+  return res.json({
+    ok: true,
+    jobId: job.id,
+    status: job.status,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+    ...(job.status === "completed" ? { result: job.result } : {})
+  });
+}
+
 function extractLeadsFromWebhook(payload) {
   if (Array.isArray(payload)) return payload;
   if (!payload || typeof payload !== "object") return [];
@@ -974,6 +1178,13 @@ app.get("/api/health", (_req, res) => {
       pncp: Boolean(PNCP_API_BASE_URL),
       pncpData: Boolean(PNCP_DATA_API_BASE_URL),
       maxSearchDays: MAX_SEARCH_DAYS,
+      pncpMaxDetailContracts: PNCP_MAX_DETAIL_CONTRATACOES,
+      maxActiveSearches: MAX_ACTIVE_SEARCHES,
+      pncpMaxInFlight: PNCP_MAX_IN_FLIGHT,
+      pncpCacheTtlMs: PNCP_CACHE_TTL_MS,
+      nvidiaConcurrency: NVIDIA_CONCURRENCY,
+      asyncJobs: searchJobs.size,
+      cronProtected: Boolean(CRON_SECRET),
       pncpPublicationFallback: PNCP_PUBLICATION_FALLBACK,
       pncpUpdateFallbackTimeoutMs: PNCP_UPDATE_FALLBACK_TIMEOUT_MS,
       pncpPublicationTimeoutMs: PNCP_PUBLICATION_TIMEOUT_MS,
@@ -1003,37 +1214,21 @@ app.get("/api/leads", async (_req, res, next) => {
   }
 });
 
-app.post("/api/buscar", async (req, res, next) => {
-  try {
-    const filters = validateSearchInput(req.body);
-    const rawLeads = await searchPncp(filters);
-    const leads = await mapWithConcurrency(rawLeads, 4, async (lead) => ({
-      ...lead,
-      resumoIA: await summarizeWithNvidia(lead)
-    }));
-
-    const [sheetsResult, telegramResult] = await Promise.allSettled([
-      sendToGoogleSheets(filters, leads),
-      sendToTelegram(filters, leads)
-    ]);
-
-    const integration = {
-      sheets: sheetsResult.status === "fulfilled" ? sheetsResult.value : { sent: false, error: sheetsResult.reason.message },
-      telegram: telegramResult.status === "fulfilled" ? telegramResult.value : { sent: false, error: telegramResult.reason.message }
-    };
-
-    return res.json({ ok: true, filtros: filters, total: leads.length, leads, integracoes: integration });
-  } catch (error) {
-    return next(error);
-  }
-});
+app.post("/api/buscar/async", acquireAsyncSearchSlot, handleAsyncSearch);
+app.get("/api/buscar/status/:jobId", getSearchJob);
+app.post("/api/buscar", acquireSearchSlot, handleSearch);
+app.post("/api/cron/buscar", requireCronSecret, acquireSearchSlot, handleSearch);
 
 app.get("*", (_req, res) => {
   res.sendFile(path.join(__dirname, "public", "index.html"));
 });
 
 app.use((error, _req, res, _next) => {
-  console.error(error);
+  if (error.status && error.status < 500) {
+    console.warn(`[HTTP ${error.status}] ${error.message}`);
+  } else {
+    console.error(error);
+  }
   res.status(error.status || 500).json({ ok: false, error: error.message || "Erro interno do servidor." });
 });
 
