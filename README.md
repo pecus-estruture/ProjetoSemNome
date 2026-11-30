@@ -27,13 +27,14 @@ Abra `http://localhost:3000`.
 - `PNCP_UPDATE_MAX_PAGES`: páginas consultadas por janela na API de atualização; padrão 20.
 - `PNCP_REQUEST_TIMEOUT_MS`: timeout de cada chamada ao PNCP, com nova tentativa automática em falhas transitórias; padrão 90000 ms.
 - `PNCP_PUBLICATION_FALLBACK`: mantém ativa a consulta complementar à rota `/v1/contratacoes/publicacao` quando a rota de atualização estiver instável; padrão `true`.
+- `PNCP_FALLBACK_ON_TIMEOUT`: permite tentar a outra fonte depois de timeout/falha de rede; padrão `false`, evitando esperar duas vezes quando o PNCP está indisponível. Ative apenas se a fonte alternativa for necessária.
 - `PNCP_UPDATE_FALLBACK_TIMEOUT_MS`: tempo para aguardar a rota de atualização antes de usar a publicação como fallback; padrão 15000 ms.
 - `PNCP_PUBLICATION_TIMEOUT_MS`: timeout da consulta de publicação usada como fallback; padrão 30000 ms.
 - `PNCP_DATA_REQUEST_TIMEOUT_MS`: timeout das consultas de itens, resultados e histórico; padrão 20000 ms.
 - `PNCP_MIN_INTERVAL_MS`: intervalo mínimo entre o início de chamadas ao PNCP; padrão 250 ms.
 - `PNCP_RATE_LIMIT_COOLDOWN_MS`: pausa aplicada depois de uma resposta HTTP 429 do PNCP; padrão 10000 ms.
 - `PNCP_PRIMARY_SOURCE`: fonte consultada primeiro; padrão `publicacao`, mais adequada para pesquisas históricas. Use `atualizacao` somente se precisar priorizar alterações recentes.
-- `PNCP_MAX_FAILED_WINDOWS`: número de janelas consecutivas que podem falhar antes de interromper uma pesquisa extensa; padrão 2. Resultados já obtidos são preservados.
+- `PNCP_MAX_FAILED_WINDOWS`: número de janelas consecutivas que podem falhar antes de interromper uma pesquisa extensa; padrão 1. Resultados já obtidos são preservados.
 - `MAX_ACTIVE_SEARCHES`: quantidade de pesquisas simultâneas permitidas no serviço; padrão 1, evitando que várias consultas concorrentes provoquem limite de requisições no PNCP.
 - `NVIDIA_CONCURRENCY`: quantidade de resumos NVIDIA simultâneos; padrão 2. `SEARCH_JOB_TTL_MS`: tempo de retenção dos resultados das pesquisas assíncronas; padrão 1 hora.
 - `IBGE_API_BASE_URL`: base usada pelo backend para carregar municípios conforme a UF selecionada; padrão `https://servicodados.ibge.gov.br/api/v1/localidades/estados`.

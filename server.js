@@ -41,6 +41,7 @@ const PNCP_DATE_WINDOW_DAYS = 31;
 const PNCP_UPDATE_MAX_PAGES = envNumber("PNCP_UPDATE_MAX_PAGES", 20, 1);
 const PNCP_REQUEST_TIMEOUT_MS = envNumber("PNCP_REQUEST_TIMEOUT_MS", 90000, 30000);
 const PNCP_PUBLICATION_FALLBACK = env("PNCP_PUBLICATION_FALLBACK") !== "false";
+const PNCP_FALLBACK_ON_TIMEOUT = env("PNCP_FALLBACK_ON_TIMEOUT") === "true";
 const PNCP_UPDATE_FALLBACK_TIMEOUT_MS = envNumber("PNCP_UPDATE_FALLBACK_TIMEOUT_MS", 15000, 10000);
 const PNCP_PUBLICATION_TIMEOUT_MS = envNumber("PNCP_PUBLICATION_TIMEOUT_MS", 30000, 15000);
 const PNCP_DATA_REQUEST_TIMEOUT_MS = envNumber("PNCP_DATA_REQUEST_TIMEOUT_MS", 20000, 10000);
@@ -49,7 +50,7 @@ const PNCP_RATE_LIMIT_COOLDOWN_MS = envNumber("PNCP_RATE_LIMIT_COOLDOWN_MS", 100
 const PNCP_MAX_IN_FLIGHT = envNumber("PNCP_MAX_IN_FLIGHT", 2, 1);
 const PNCP_CACHE_TTL_MS = envNumber("PNCP_CACHE_TTL_MS", 600000, 0);
 const PNCP_PRIMARY_SOURCE = env("PNCP_PRIMARY_SOURCE") === "atualizacao" ? "atualizacao" : "publicacao";
-const PNCP_MAX_FAILED_WINDOWS = envNumber("PNCP_MAX_FAILED_WINDOWS", 2, 1);
+const PNCP_MAX_FAILED_WINDOWS = envNumber("PNCP_MAX_FAILED_WINDOWS", 1, 1);
 const MAX_ACTIVE_SEARCHES = envNumber("MAX_ACTIVE_SEARCHES", 1, 1);
 const NVIDIA_CONCURRENCY = envNumber("NVIDIA_CONCURRENCY", 2, 1);
 const SEARCH_JOB_TTL_MS = envNumber("SEARCH_JOB_TTL_MS", 3600000, 60000);
@@ -688,6 +689,12 @@ async function fetchContractsForWindow(filters, range) {
     return { contracts: [], errors: [sourceError(primary)] };
   }
 
+  const primaryFailedByNetwork = primary.result.status === "rejected"
+    && [502, 504].includes(primary.result.reason?.status);
+  if (primaryFailedByNetwork && !PNCP_FALLBACK_ON_TIMEOUT) {
+    return { contracts: [], errors: [sourceError(primary)] };
+  }
+
   if (!PNCP_PUBLICATION_FALLBACK) {
     return {
       contracts: primary.result.status === "fulfilled" ? primary.result.value : [],
@@ -891,11 +898,15 @@ async function searchPncp(filters) {
   let lastWindowError;
   let failedWindows = 0;
   const ranges = splitDateRange(filters.dataInicial, filters.dataFinal);
+  const startedAt = Date.now();
+  console.log(`[PNCP] pesquisa iniciada escopo=${filters.escopo} uf=${filters.uf || "federal"} janelas=${ranges.length}`);
 
   for (const range of ranges) {
+    const windowStartedAt = Date.now();
     try {
       const { contracts: windowContracts, errors } = await fetchContractsForWindow(filters, range);
       contracts.push(...windowContracts);
+      console.log(`[PNCP] janela concluída periodo=${range.dataInicial}/${range.dataFinal} contratos=${windowContracts.length} erros=${errors.length} ms=${Date.now() - windowStartedAt}`);
       for (const error of errors) {
         console.warn(`Fonte PNCP indisponível (${range.dataInicial} a ${range.dataFinal}):`, error.message);
       }
@@ -912,13 +923,18 @@ async function searchPncp(filters) {
     } catch (error) {
       lastWindowError = error;
       console.warn(`Janela PNCP indisponível (${range.dataInicial} a ${range.dataFinal}):`, error.message);
+      console.warn(`[PNCP] janela encerrada com erro periodo=${range.dataInicial}/${range.dataFinal} ms=${Date.now() - windowStartedAt}`);
       if (error.status === 429) break;
       failedWindows += 1;
       if (failedWindows >= PNCP_MAX_FAILED_WINDOWS) break;
     }
   }
 
-  if (!contracts.length && lastWindowError) throw lastWindowError;
+  if (!contracts.length && lastWindowError) {
+    console.warn(`[PNCP] pesquisa sem contratos ms=${Date.now() - startedAt}`);
+    throw lastWindowError;
+  }
+  console.log(`[PNCP] pesquisa de contratos concluída contratos=${contracts.length} ms=${Date.now() - startedAt}`);
 
   const uniqueContracts = new Map();
   for (const contract of contracts) {
@@ -1186,6 +1202,7 @@ app.get("/api/health", (_req, res) => {
       asyncJobs: searchJobs.size,
       cronProtected: Boolean(CRON_SECRET),
       pncpPublicationFallback: PNCP_PUBLICATION_FALLBACK,
+      pncpFallbackOnTimeout: PNCP_FALLBACK_ON_TIMEOUT,
       pncpUpdateFallbackTimeoutMs: PNCP_UPDATE_FALLBACK_TIMEOUT_MS,
       pncpPublicationTimeoutMs: PNCP_PUBLICATION_TIMEOUT_MS,
       pncpMinIntervalMs: PNCP_MIN_INTERVAL_MS,
