@@ -20,7 +20,8 @@ Abra `http://localhost:3000`.
 - `GOOGLE_SHEETS_WEBHOOK_URL` (ou `GOOGLE_SHEETS_URL`): endpoint que recebe `POST` com `{ action, filtros, leads }` e responde a `GET` com os leads salvos. Sem a variável, a aplicação continua funcionando apenas em memória.
 - `TELEGRAM_API_BASE_URL` (ou `TELEGRAM_API_URL`), `TELEGRAM_BOT_TOKEN` e `TELEGRAM_CHAT_ID`: envio do resumo da pesquisa para o Telegram.
 - `PORT`: porta HTTP, definida automaticamente pelo Render quando disponível.
-- `MAX_LEADS` e `PNCP_MAX_CONTRATACOES`: limites operacionais opcionais.
+- `MAX_LEADS`, `PNCP_MAX_CONTRATACOES` e `PNCP_MAX_DETAIL_CONTRATACOES`: limites operacionais opcionais. A listagem pode trazer até 300 contratações, mas o detalhamento de itens/resultados é limitado a 60 por pesquisa para evitar estouro de tempo no Render.
+- `PNCP_MAX_IN_FLIGHT`: número máximo de chamadas PNCP simultâneas; padrão 2. `PNCP_CACHE_TTL_MS`: tempo de cache em memória para itens, resultados, histórico e resumos; padrão 10 minutos.
 - `MAX_SEARCH_DAYS`: limite do período informado pelo usuário; padrão de 730 dias (2 anos). O backend divide automaticamente o período em janelas de até 31 dias para consultar o PNCP.
 - Os logs do Render usam o prefixo `[NVIDIA]` para indicar se o resumo foi iniciado, concluído, retornou sem conteúdo ou caiu no resumo local de fallback. O `/api/health` também informa se `NVIDIA_API_KEY` está configurada.
 - `PNCP_UPDATE_MAX_PAGES`: páginas consultadas por janela na API de atualização; padrão 20.
@@ -33,13 +34,17 @@ Abra `http://localhost:3000`.
 - `PNCP_RATE_LIMIT_COOLDOWN_MS`: pausa aplicada depois de uma resposta HTTP 429 do PNCP; padrão 10000 ms.
 - `PNCP_PRIMARY_SOURCE`: fonte consultada primeiro; padrão `publicacao`, mais adequada para pesquisas históricas. Use `atualizacao` somente se precisar priorizar alterações recentes.
 - `PNCP_MAX_FAILED_WINDOWS`: número de janelas consecutivas que podem falhar antes de interromper uma pesquisa extensa; padrão 2. Resultados já obtidos são preservados.
+- `MAX_ACTIVE_SEARCHES`: quantidade de pesquisas simultâneas permitidas no serviço; padrão 1, evitando que várias consultas concorrentes provoquem limite de requisições no PNCP.
+- `NVIDIA_CONCURRENCY`: quantidade de resumos NVIDIA simultâneos; padrão 2. `SEARCH_JOB_TTL_MS`: tempo de retenção dos resultados das pesquisas assíncronas; padrão 1 hora.
 - `IBGE_API_BASE_URL`: base usada pelo backend para carregar municípios conforme a UF selecionada; padrão `https://servicodados.ibge.gov.br/api/v1/localidades/estados`.
 
 O webhook da planilha deve aceitar o lote enviado pela aplicação. Cada lead contém fornecedor, identificação, objeto, classificação, ocorrência, resumo da IA, órgão, data e link do PNCP. A implementação do webhook pode fazer `upsert` usando o campo `id`.
 
 ## Escopos da pesquisa
 
-`POST /api/buscar` aceita `escopo` como `estado`, `cidade` ou `federal`. O escopo estadual usa a UF da unidade compradora e filtra órgãos estaduais pelo código oficial `orgaoEntidade.esferaId=E`; o municipal usa UF e código IBGE da unidade; o federal consulta sem UF e filtra `orgaoEntidade.esferaId=F`. A busca tenta a rota oficial de atualização (`dataAtualizacaoGlobal`) e complementa com a rota de publicação quando necessário, evitando que uma indisponibilidade do índice de atualização elimine os leads. Os resultados e o status dos itens são confirmados nas rotas oficiais de itens e resultados da contratação.
+`POST /api/buscar` aceita `escopo` como `estado`, `cidade` ou `federal`. O escopo estadual usa a UF da unidade compradora e filtra órgãos estaduais pelo código oficial `orgaoEntidade.esferaId=E`; o municipal usa UF e código IBGE da unidade; o federal consulta sem UF e filtra `orgaoEntidade.esferaId=F`. A busca prioriza a rota oficial de publicação e usa a rota de atualização como fallback, evitando que uma indisponibilidade do índice de atualização elimine os leads. Os resultados e o status dos itens são confirmados nas rotas oficiais de itens e resultados da contratação.
+
+O dashboard usa `POST /api/buscar/async` e consulta `GET /api/buscar/status/:jobId`, evitando manter a requisição do navegador aberta durante a consulta ao PNCP. A rota síncrona `POST /api/buscar` continua disponível para integrações existentes.
 
 A tela também oferece palavra-chave, status, tipo de instrumento convocatório, ano, modalidade, órgão, unidade, UF, município, esfera, poder, fonte/plataforma, emenda parlamentar, normativos, amparos legais, modo de disputa, critério de julgamento, fornecedor/arrematante, item sigiloso e nota fiscal eletrônica. A rota `GET /api/municipios?uf=GO` carrega a lista de municípios do estado escolhido via IBGE.
 
@@ -54,7 +59,7 @@ Configure as variáveis do `.env.example` no painel do Render. O código não de
 
 ## Workflow diário
 
-`.github/workflows/cron-diario.yml` roda às 10:00 UTC (07:00 em Brasília), envia `escopo=estado`, `UF=GO` e pesquisa o dia anterior. Se `CRON_SECRET` estiver definido no GitHub e no Render, o workflow também envia o header `Authorization: Bearer ...`.
+`.github/workflows/cron-diario.yml` roda às 10:00 UTC (07:00 em Brasília), envia `escopo=estado`, `UF=GO` e pesquisa o dia anterior pela rota protegida `/api/cron/buscar`. Se `CRON_SECRET` estiver definido no GitHub e no Render, o workflow envia o header `Authorization: Bearer ...`; a rota pública `/api/buscar` continua disponível para o dashboard.
 
 
 
