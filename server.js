@@ -37,6 +37,7 @@ const PNCP_DATA_REQUEST_TIMEOUT_MS = Math.max(10000, Number(process.env.PNCP_DAT
 const PNCP_MIN_INTERVAL_MS = Math.max(0, Number(process.env.PNCP_MIN_INTERVAL_MS || 250));
 const PNCP_RATE_LIMIT_COOLDOWN_MS = Math.max(1000, Number(process.env.PNCP_RATE_LIMIT_COOLDOWN_MS || 10000));
 const PNCP_PRIMARY_SOURCE = env("PNCP_PRIMARY_SOURCE") === "atualizacao" ? "atualizacao" : "publicacao";
+const PNCP_MAX_FAILED_WINDOWS = Math.max(1, Number(process.env.PNCP_MAX_FAILED_WINDOWS || 2));
 const PNCP_MODALIDADE_PREGAO_ELETRONICO = 6;
 const IBGE_API_BASE_URL = (env("IBGE_API_BASE_URL") || "https://servicodados.ibge.gov.br/api/v1/localidades/estados").replace(/\/+$/, "");
 const municipalityCache = new Map();
@@ -207,7 +208,7 @@ async function requestWithRetry(url, options = {}, timeoutMs = 30000, attempts =
       return await request(url, options, timeoutMs);
     } catch (error) {
       lastError = error;
-      if (attempt >= attempts || !isRetryable(error)) throw error;
+      if (attempt >= attempts || !isRetryable(error) || error.status === 429) throw error;
       const retryDelay = error.status === 429 ? Math.max(error.retryAfterMs || 0, 10000) : attempt * 1500;
       await new Promise((resolve) => setTimeout(resolve, retryDelay));
     }
@@ -224,18 +225,15 @@ async function pncpRequest(url, { timeoutMs = PNCP_REQUEST_TIMEOUT_MS, attempts 
   try {
     const waitMs = Math.max(pncpNextRequestAt, pncpRateLimitUntil) - Date.now();
     if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
-    pncpNextRequestAt = Date.now() + PNCP_MIN_INTERVAL_MS;
-  } finally {
-    releaseGate();
-  }
-
-  try {
     return await requestWithRetry(url, {}, timeoutMs, attempts);
   } catch (error) {
     if (error.status === 429) {
       pncpRateLimitUntil = Date.now() + Math.max(PNCP_RATE_LIMIT_COOLDOWN_MS, error.retryAfterMs || 0);
     }
     throw error;
+  } finally {
+    pncpNextRequestAt = Date.now() + PNCP_MIN_INTERVAL_MS;
+    releaseGate();
   }
 }
 
@@ -616,6 +614,10 @@ async function fetchContractsForWindow(filters, range) {
     return { contracts: primary.result.value, errors: [] };
   }
 
+  if (primary.result.status === "rejected" && primary.result.reason?.status === 429) {
+    return { contracts: [], errors: [sourceError(primary)] };
+  }
+
   if (!PNCP_PUBLICATION_FALLBACK) {
     return {
       contracts: primary.result.status === "fulfilled" ? primary.result.value : [],
@@ -811,6 +813,7 @@ async function summarizeWithNvidia(lead) {
 async function searchPncp(filters) {
   const contracts = [];
   let lastWindowError;
+  let failedWindows = 0;
   const ranges = splitDateRange(filters.dataInicial, filters.dataFinal);
 
   for (const range of ranges) {
@@ -821,9 +824,21 @@ async function searchPncp(filters) {
         console.warn(`Fonte PNCP indisponível (${range.dataInicial} a ${range.dataFinal}):`, error.message);
       }
       if (!windowContracts.length && errors.length) lastWindowError = errors.at(-1);
+      if (errors.some((error) => error.status === 429)) {
+        console.warn(`Pesquisa PNCP interrompida após limite de requisições na janela ${range.dataInicial} a ${range.dataFinal}.`);
+        break;
+      }
+      failedWindows = windowContracts.length || !errors.length ? 0 : failedWindows + 1;
+      if (failedWindows >= PNCP_MAX_FAILED_WINDOWS) {
+        console.warn(`Pesquisa PNCP interrompida após ${failedWindows} janelas indisponíveis consecutivas.`);
+        break;
+      }
     } catch (error) {
       lastWindowError = error;
       console.warn(`Janela PNCP indisponível (${range.dataInicial} a ${range.dataFinal}):`, error.message);
+      if (error.status === 429) break;
+      failedWindows += 1;
+      if (failedWindows >= PNCP_MAX_FAILED_WINDOWS) break;
     }
   }
 
@@ -965,6 +980,7 @@ app.get("/api/health", (_req, res) => {
       pncpMinIntervalMs: PNCP_MIN_INTERVAL_MS,
       pncpRateLimitCooldownMs: PNCP_RATE_LIMIT_COOLDOWN_MS,
       pncpPrimarySource: PNCP_PRIMARY_SOURCE,
+      pncpMaxFailedWindows: PNCP_MAX_FAILED_WINDOWS,
       ibge: Boolean(IBGE_API_BASE_URL),
       nvidia: Boolean(NVIDIA_API_KEY),
       googleSheets: Boolean(GOOGLE_SHEETS_WEBHOOK_URL),
