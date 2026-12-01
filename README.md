@@ -24,20 +24,23 @@ Abra `http://localhost:3000`.
 - `PNCP_MAX_IN_FLIGHT`: número máximo de chamadas PNCP simultâneas; padrão 2. `PNCP_CACHE_TTL_MS`: tempo de cache em memória para itens, resultados, histórico e resumos; padrão 10 minutos.
 - `MAX_SEARCH_DAYS`: limite do período informado pelo usuário; padrão de 730 dias (2 anos). O backend divide automaticamente o período em janelas de até 31 dias para consultar o PNCP.
 - Os logs do Render usam o prefixo `[NVIDIA]` para indicar se o resumo foi iniciado, concluído, retornou sem conteúdo ou caiu no resumo local de fallback. O `/api/health` também informa se `NVIDIA_API_KEY` está configurada.
-- `PNCP_UPDATE_MAX_PAGES`: limite máximo de páginas consultadas por janela na API de atualização. `PNCP_MAX_SEARCH_PAGES` aplica um teto de páginas para as fontes de contratação e tem padrão 2, reduzindo o tempo de resposta sem ultrapassar o limite federal de contratos.
-- `PNCP_REQUEST_TIMEOUT_MS`: timeout de cada chamada ao PNCP, com nova tentativa automática em falhas transitórias; padrão 90000 ms.
+- `PNCP_UPDATE_MAX_PAGES`: limite máximo de páginas consultadas por janela na API de atualização. `PNCP_MAX_SEARCH_PAGES` e `PNCP_FEDERAL_MAX_SEARCH_PAGES` aplicam tetos de páginas para as fontes de contratação e têm padrão 2. `PNCP_PAGE_SIZE` usa 50 registros por página em estado/cidade; `PNCP_FEDERAL_PAGE_SIZE` usa 10 no escopo federal, pois o PNCP costuma exceder o timeout ao montar páginas federais grandes.
+- `PNCP_REQUEST_TIMEOUT_MS`: timeout de cada chamada ao PNCP. `PNCP_SOURCE_ATTEMPTS` controla as tentativas por página, padrão 2; o backoff é aplicado apenas a falhas transitórias e respeita `Retry-After` quando o PNCP responde 429.
 - `PNCP_PUBLICATION_FALLBACK`: mantém ativa a consulta complementar à rota `/v1/contratacoes/publicacao` quando a rota de atualização estiver instável; padrão `true`.
-- `PNCP_FALLBACK_ON_TIMEOUT`: permite tentar a outra fonte depois de timeout/falha de rede; padrão `false`, evitando esperar duas vezes quando o PNCP está indisponível. Ative apenas se a fonte alternativa for necessária.
+- `PNCP_FALLBACK_ON_TIMEOUT`: permite tentar a outra fonte depois de timeout/falha de rede; padrão `true`. Para o escopo federal, o fallback permanece ativo mesmo se essa variável estiver antiga como `false`, evitando que um timeout da publicação encerre a pesquisa sem dados.
 - `PNCP_UPDATE_FALLBACK_TIMEOUT_MS`: tempo para aguardar a rota de atualização antes de usar a publicação como fallback; padrão 15000 ms.
 - `PNCP_PUBLICATION_TIMEOUT_MS`: timeout da consulta de publicação usada como fallback; padrão 30000 ms.
 - `PNCP_DATA_REQUEST_TIMEOUT_MS`: timeout das consultas de itens, resultados e histórico; padrão 20000 ms.
 - `PNCP_MIN_INTERVAL_MS`: intervalo mínimo entre o início de chamadas ao PNCP; padrão 250 ms.
 - `PNCP_RATE_LIMIT_COOLDOWN_MS`: pausa aplicada depois de uma resposta HTTP 429 do PNCP; padrão 10000 ms.
 - `PNCP_PRIMARY_SOURCE`: fonte consultada primeiro; padrão `publicacao`, mais adequada para pesquisas históricas. Use `atualizacao` somente se precisar priorizar alterações recentes.
+- `PNCP_RETRY_429`: repete uma vez as respostas 429 respeitando o intervalo informado pelo servidor; padrão `true`. `PNCP_HTTP_REFERER` define o referenciador enviado junto com `Accept`, `Accept-Encoding` e `User-Agent` para reduzir falsos bloqueios do WAF.
 - `PNCP_MAX_FAILED_WINDOWS`: número de janelas consecutivas que podem falhar antes de interromper uma pesquisa extensa; padrão 1. Resultados já obtidos são preservados.
 - `MAX_ACTIVE_SEARCHES`: quantidade de pesquisas simultâneas permitidas no serviço; padrão 1, evitando que várias consultas concorrentes provoquem limite de requisições no PNCP.
 - `NVIDIA_CONCURRENCY`: quantidade de resumos NVIDIA simultâneos; padrão 2. `NVIDIA_REASONING_BUDGET=0` desativa o orçamento de raciocínio do Nemotron para priorizar a frase final; o backend também aceita respostas compatíveis que usem `message.content`, `choices[].text` ou `message.reasoning_content`. `SEARCH_JOB_TTL_MS`: tempo de retenção dos resultados das pesquisas assíncronas; padrão 1 hora.
 - `IBGE_API_BASE_URL`: base usada pelo backend para carregar municípios conforme a UF selecionada; padrão `https://servicodados.ibge.gov.br/api/v1/localidades/estados`.
+
+A camada de transporte aplica padrões de tolerância observados nos clientes públicos [AnxietyLab/pncp-cli](https://github.com/AnxietyLab/pncp-cli) e [LicitaFlow](https://github.com/Enzo47961/licitaflow-licitacoes): headers compatíveis com o portal, detecção de página HTML do WAF, backoff para falhas transitórias, cache/deduplicação já existente no SaaS e páginas menores quando o escopo federal é consultado. O código do SaaS continua em Node.js e consulta somente as APIs públicas oficiais do PNCP.
 
 O webhook da planilha deve aceitar o lote enviado pela aplicação. Cada lead contém fornecedor, identificação, objeto, classificação, ocorrência, resumo da IA, órgão, data e link do PNCP. A implementação do webhook pode fazer `upsert` usando o campo `id`.
 

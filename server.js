@@ -42,9 +42,14 @@ const MAX_SEARCH_DAYS = envNumber("MAX_SEARCH_DAYS", 730, 31);
 const PNCP_DATE_WINDOW_DAYS = 31;
 const PNCP_UPDATE_MAX_PAGES = envNumber("PNCP_UPDATE_MAX_PAGES", 20, 1);
 const PNCP_MAX_SEARCH_PAGES = envNumber("PNCP_MAX_SEARCH_PAGES", 2, 1);
+const PNCP_FEDERAL_MAX_SEARCH_PAGES = envNumber("PNCP_FEDERAL_MAX_SEARCH_PAGES", 2, 1);
+const PNCP_PAGE_SIZE = Math.min(50, envNumber("PNCP_PAGE_SIZE", 50, 10));
+const PNCP_FEDERAL_PAGE_SIZE = Math.min(50, envNumber("PNCP_FEDERAL_PAGE_SIZE", 10, 10));
 const PNCP_REQUEST_TIMEOUT_MS = envNumber("PNCP_REQUEST_TIMEOUT_MS", 90000, 30000);
+const PNCP_SOURCE_ATTEMPTS = envNumber("PNCP_SOURCE_ATTEMPTS", 2, 1);
 const PNCP_PUBLICATION_FALLBACK = env("PNCP_PUBLICATION_FALLBACK") !== "false";
-const PNCP_FALLBACK_ON_TIMEOUT = env("PNCP_FALLBACK_ON_TIMEOUT") === "true";
+const PNCP_FALLBACK_ON_TIMEOUT = env("PNCP_FALLBACK_ON_TIMEOUT") !== "false";
+const PNCP_RETRY_429 = env("PNCP_RETRY_429") !== "false";
 const PNCP_UPDATE_FALLBACK_TIMEOUT_MS = envNumber("PNCP_UPDATE_FALLBACK_TIMEOUT_MS", 15000, 10000);
 const PNCP_PUBLICATION_TIMEOUT_MS = envNumber("PNCP_PUBLICATION_TIMEOUT_MS", 30000, 15000);
 const PNCP_DATA_REQUEST_TIMEOUT_MS = envNumber("PNCP_DATA_REQUEST_TIMEOUT_MS", 20000, 10000);
@@ -59,6 +64,7 @@ const NVIDIA_CONCURRENCY = envNumber("NVIDIA_CONCURRENCY", 2, 1);
 const NVIDIA_REASONING_BUDGET = envNumber("NVIDIA_REASONING_BUDGET", 0, 0);
 const SEARCH_JOB_TTL_MS = envNumber("SEARCH_JOB_TTL_MS", 3600000, 60000);
 const PNCP_MODALIDADE_PREGAO_ELETRONICO = 6;
+const PNCP_HTTP_REFERER = env("PNCP_HTTP_REFERER") || "https://pncp.gov.br/app/editais";
 const IBGE_API_BASE_URL = (env("IBGE_API_BASE_URL") || "https://servicodados.ibge.gov.br/api/v1/localidades/estados").replace(/\/+$/, "");
 const municipalityCache = new Map();
 let pncpNextRequestAt = 0;
@@ -189,7 +195,9 @@ async function request(url, options = {}, timeoutMs = 30000) {
       signal: controller.signal,
       headers: {
         Accept: "application/json",
+        "Accept-Encoding": "gzip",
         "User-Agent": "PECUS-Consultoria-Licitacoes/1.0",
+        Referer: PNCP_HTTP_REFERER,
         ...(options.headers || {})
       }
     });
@@ -199,6 +207,10 @@ async function request(url, options = {}, timeoutMs = 30000) {
       body = text ? JSON.parse(text) : null;
     } catch {
       body = text;
+    }
+
+    if (response.ok && typeof body === "string" && /^\s*<(?:!doctype|html|head|body)/i.test(body)) {
+      throw httpError(`Resposta HTML inesperada do PNCP em ${safeUrlForLog(url)}.`, 502);
     }
 
     if (!response.ok) {
@@ -236,7 +248,7 @@ async function requestWithRetry(url, options = {}, timeoutMs = 30000, attempts =
       return await request(url, options, timeoutMs);
     } catch (error) {
       lastError = error;
-      if (attempt >= attempts || !isRetryable(error) || error.status === 429) throw error;
+      if (attempt >= attempts || !isRetryable(error) || (error.status === 429 && !PNCP_RETRY_429)) throw error;
       const retryDelay = error.status === 429 ? Math.max(error.retryAfterMs || 0, 10000) : attempt * 1500;
       await new Promise((resolve) => setTimeout(resolve, retryDelay));
     }
@@ -650,7 +662,12 @@ function searchContractLimits(filters) {
   return {
     maxItems: Math.min(MAX_CONTRATACOES, isFederal ? PNCP_FEDERAL_MAX_CONTRATACOES : MAX_CONTRATACOES),
     maxDetail: Math.min(PNCP_MAX_DETAIL_CONTRATACOES, isFederal ? PNCP_FEDERAL_MAX_DETAIL_CONTRATACOES : PNCP_MAX_DETAIL_CONTRATACOES),
-    maxPages: Math.min(PNCP_UPDATE_MAX_PAGES, PNCP_MAX_SEARCH_PAGES)
+    maxPages: Math.min(
+      PNCP_UPDATE_MAX_PAGES,
+      PNCP_MAX_SEARCH_PAGES,
+      isFederal ? PNCP_FEDERAL_MAX_SEARCH_PAGES : PNCP_MAX_SEARCH_PAGES
+    ),
+    pageSize: isFederal ? PNCP_FEDERAL_PAGE_SIZE : PNCP_PAGE_SIZE
   };
 }
 
@@ -680,11 +697,11 @@ async function fetchContractsForWindow(filters, range) {
     const source = sourceRequests[name];
     try {
       const value = await fetchPaginated(source.pathname, source.params, {
-        pageSize: 50,
+        pageSize: limits.pageSize,
         maxPages: limits.maxPages,
         maxItems: limits.maxItems,
         timeoutMs: source.timeoutMs,
-        attempts: 1
+        attempts: PNCP_SOURCE_ATTEMPTS
       });
       return { name, source, result: { status: "fulfilled", value } };
     } catch (reason) {
@@ -705,7 +722,8 @@ async function fetchContractsForWindow(filters, range) {
 
   const primaryFailedByNetwork = primary.result.status === "rejected"
     && [502, 504].includes(primary.result.reason?.status);
-  if (primaryFailedByNetwork && !PNCP_FALLBACK_ON_TIMEOUT) {
+  const fallbackOnTimeout = PNCP_FALLBACK_ON_TIMEOUT || filters.escopo === "federal";
+  if (primaryFailedByNetwork && !fallbackOnTimeout) {
     return { contracts: [], errors: [sourceError(primary)] };
   }
 
@@ -1226,6 +1244,10 @@ app.get("/api/health", (_req, res) => {
       maxSearchDays: MAX_SEARCH_DAYS,
       pncpFederalMaxContracts: PNCP_FEDERAL_MAX_CONTRATACOES,
       pncpFederalMaxDetailContracts: PNCP_FEDERAL_MAX_DETAIL_CONTRATACOES,
+      pncpFederalMaxSearchPages: PNCP_FEDERAL_MAX_SEARCH_PAGES,
+      pncpPageSize: PNCP_PAGE_SIZE,
+      pncpFederalPageSize: PNCP_FEDERAL_PAGE_SIZE,
+      pncpSourceAttempts: PNCP_SOURCE_ATTEMPTS,
       pncpMaxDetailContracts: PNCP_MAX_DETAIL_CONTRATACOES,
       pncpMaxSearchPages: PNCP_MAX_SEARCH_PAGES,
       maxActiveSearches: MAX_ACTIVE_SEARCHES,
@@ -1237,6 +1259,7 @@ app.get("/api/health", (_req, res) => {
       cronProtected: Boolean(CRON_SECRET),
       pncpPublicationFallback: PNCP_PUBLICATION_FALLBACK,
       pncpFallbackOnTimeout: PNCP_FALLBACK_ON_TIMEOUT,
+      pncpRetry429: PNCP_RETRY_429,
       pncpUpdateFallbackTimeoutMs: PNCP_UPDATE_FALLBACK_TIMEOUT_MS,
       pncpPublicationTimeoutMs: PNCP_PUBLICATION_TIMEOUT_MS,
       pncpMinIntervalMs: PNCP_MIN_INTERVAL_MS,
