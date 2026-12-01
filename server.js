@@ -36,9 +36,12 @@ const CRON_SECRET = env("CRON_SECRET");
 const MAX_LEADS = envNumber("MAX_LEADS", 200, 1);
 const MAX_CONTRATACOES = envNumber("PNCP_MAX_CONTRATACOES", 300, 1);
 const PNCP_MAX_DETAIL_CONTRATACOES = envNumber("PNCP_MAX_DETAIL_CONTRATACOES", 60, 1);
+const PNCP_FEDERAL_MAX_CONTRATACOES = envNumber("PNCP_FEDERAL_MAX_CONTRATACOES", 100, 1);
+const PNCP_FEDERAL_MAX_DETAIL_CONTRATACOES = envNumber("PNCP_FEDERAL_MAX_DETAIL_CONTRATACOES", 20, 1);
 const MAX_SEARCH_DAYS = envNumber("MAX_SEARCH_DAYS", 730, 31);
 const PNCP_DATE_WINDOW_DAYS = 31;
 const PNCP_UPDATE_MAX_PAGES = envNumber("PNCP_UPDATE_MAX_PAGES", 20, 1);
+const PNCP_MAX_SEARCH_PAGES = envNumber("PNCP_MAX_SEARCH_PAGES", 2, 1);
 const PNCP_REQUEST_TIMEOUT_MS = envNumber("PNCP_REQUEST_TIMEOUT_MS", 90000, 30000);
 const PNCP_PUBLICATION_FALLBACK = env("PNCP_PUBLICATION_FALLBACK") !== "false";
 const PNCP_FALLBACK_ON_TIMEOUT = env("PNCP_FALLBACK_ON_TIMEOUT") === "true";
@@ -53,6 +56,7 @@ const PNCP_PRIMARY_SOURCE = env("PNCP_PRIMARY_SOURCE") === "atualizacao" ? "atua
 const PNCP_MAX_FAILED_WINDOWS = envNumber("PNCP_MAX_FAILED_WINDOWS", 1, 1);
 const MAX_ACTIVE_SEARCHES = envNumber("MAX_ACTIVE_SEARCHES", 1, 1);
 const NVIDIA_CONCURRENCY = envNumber("NVIDIA_CONCURRENCY", 2, 1);
+const NVIDIA_REASONING_BUDGET = envNumber("NVIDIA_REASONING_BUDGET", 0, 0);
 const SEARCH_JOB_TTL_MS = envNumber("SEARCH_JOB_TTL_MS", 3600000, 60000);
 const PNCP_MODALIDADE_PREGAO_ELETRONICO = 6;
 const IBGE_API_BASE_URL = (env("IBGE_API_BASE_URL") || "https://servicodados.ibge.gov.br/api/v1/localidades/estados").replace(/\/+$/, "");
@@ -641,8 +645,18 @@ function pncpSearchParams(filters, range) {
   };
 }
 
+function searchContractLimits(filters) {
+  const isFederal = filters.escopo === "federal";
+  return {
+    maxItems: Math.min(MAX_CONTRATACOES, isFederal ? PNCP_FEDERAL_MAX_CONTRATACOES : MAX_CONTRATACOES),
+    maxDetail: Math.min(PNCP_MAX_DETAIL_CONTRATACOES, isFederal ? PNCP_FEDERAL_MAX_DETAIL_CONTRATACOES : PNCP_MAX_DETAIL_CONTRATACOES),
+    maxPages: Math.min(PNCP_UPDATE_MAX_PAGES, PNCP_MAX_SEARCH_PAGES)
+  };
+}
+
 async function fetchContractsForWindow(filters, range) {
   const params = pncpSearchParams(filters, range);
+  const limits = searchContractLimits(filters);
   const publicationParams = { ...params };
   delete publicationParams.codigoModoDisputa;
 
@@ -667,8 +681,8 @@ async function fetchContractsForWindow(filters, range) {
     try {
       const value = await fetchPaginated(source.pathname, source.params, {
         pageSize: 50,
-        maxPages: PNCP_UPDATE_MAX_PAGES,
-        maxItems: MAX_CONTRATACOES,
+        maxPages: limits.maxPages,
+        maxItems: limits.maxItems,
         timeoutMs: source.timeoutMs,
         attempts: 1
       });
@@ -821,6 +835,16 @@ function fallbackSummary(lead) {
   return "Não venceu o item conforme a ocorrência registrada no PNCP.";
 }
 
+function extractNvidiaContent(body) {
+  const choice = body?.choices?.[0] || {};
+  const candidates = [
+    choice?.message?.content,
+    choice?.text,
+    choice?.message?.reasoning_content
+  ];
+  return candidates.find((value) => typeof value === "string" && value.trim()) || "";
+}
+
 function purchaseHasResultOrIsFinished(contract) {
   const hasResultFlag = booleanValue(firstValue(contract, ["existeResultado", "temResultado", "temResultados", "possuiResultado"]));
   const homologatedValue = Number(firstValue(contract, ["valorTotalHomologado", "valorHomologado"]));
@@ -870,7 +894,8 @@ async function summarizeWithNvidia(lead) {
       body: JSON.stringify({
         model: NVIDIA_MODEL,
         temperature: 0.2,
-        max_tokens: 80,
+        max_tokens: 160,
+        chat_template_kwargs: { reasoning_budget: NVIDIA_REASONING_BUDGET },
         messages: [
           { role: "system", content: "Você é um analista objetivo de resultados de licitações." },
           { role: "user", content: prompt }
@@ -878,9 +903,14 @@ async function summarizeWithNvidia(lead) {
       })
     }, 30000);
 
-    const content = body?.choices?.[0]?.message?.content;
+    const content = extractNvidiaContent(body);
     if (!content) {
-      console.warn(`[NVIDIA] resposta sem conteúdo lead=${lead.id} status=${status} ms=${Date.now() - startedAt}; usando fallback local.`);
+      const choice = body?.choices?.[0];
+      const choiceKeys = choice && typeof choice === "object" ? Object.keys(choice).join(",") || "nenhuma" : "sem_choice";
+      const messageKeys = choice?.message && typeof choice.message === "object"
+        ? Object.keys(choice.message).join(",") || "nenhuma"
+        : "sem_message";
+      console.warn(`[NVIDIA] resposta sem conteúdo lead=${lead.id} status=${status} choiceKeys=${choiceKeys} messageKeys=${messageKeys} ms=${Date.now() - startedAt}; usando fallback local.`);
       return cacheSet(nvidiaSummaryCache, cacheKey, fallbackSummary(lead));
     }
     const summary = String(content).replace(/\s+/g, " ").trim().replace(/^[-•]\s*/, "");
@@ -944,7 +974,7 @@ async function searchPncp(filters) {
 
   const eligibleContracts = [...uniqueContracts.values()]
     .filter((contract) => purchaseHasResultOrIsFinished(contract) && contractMatchesFilters(contract, filters))
-    .slice(0, Math.min(MAX_CONTRATACOES, PNCP_MAX_DETAIL_CONTRATACOES));
+    .slice(0, searchContractLimits(filters).maxDetail);
 
   const contractResults = await mapWithConcurrency(eligibleContracts, 3, async (contract) => {
     const identity = getContractIdentity(contract);
@@ -1194,11 +1224,15 @@ app.get("/api/health", (_req, res) => {
       pncp: Boolean(PNCP_API_BASE_URL),
       pncpData: Boolean(PNCP_DATA_API_BASE_URL),
       maxSearchDays: MAX_SEARCH_DAYS,
+      pncpFederalMaxContracts: PNCP_FEDERAL_MAX_CONTRATACOES,
+      pncpFederalMaxDetailContracts: PNCP_FEDERAL_MAX_DETAIL_CONTRATACOES,
       pncpMaxDetailContracts: PNCP_MAX_DETAIL_CONTRATACOES,
+      pncpMaxSearchPages: PNCP_MAX_SEARCH_PAGES,
       maxActiveSearches: MAX_ACTIVE_SEARCHES,
       pncpMaxInFlight: PNCP_MAX_IN_FLIGHT,
       pncpCacheTtlMs: PNCP_CACHE_TTL_MS,
       nvidiaConcurrency: NVIDIA_CONCURRENCY,
+      nvidiaReasoningBudget: NVIDIA_REASONING_BUDGET,
       asyncJobs: searchJobs.size,
       cronProtected: Boolean(CRON_SECRET),
       pncpPublicationFallback: PNCP_PUBLICATION_FALLBACK,

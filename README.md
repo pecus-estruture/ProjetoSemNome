@@ -20,11 +20,11 @@ Abra `http://localhost:3000`.
 - `GOOGLE_SHEETS_WEBHOOK_URL` (ou `GOOGLE_SHEETS_URL`): endpoint que recebe `POST` com `{ action, filtros, leads }` e responde a `GET` com os leads salvos. Sem a variável, a aplicação continua funcionando apenas em memória.
 - `TELEGRAM_API_BASE_URL` (ou `TELEGRAM_API_URL`), `TELEGRAM_BOT_TOKEN` e `TELEGRAM_CHAT_ID`: envio do resumo da pesquisa para o Telegram.
 - `PORT`: porta HTTP, definida automaticamente pelo Render quando disponível.
-- `MAX_LEADS`, `PNCP_MAX_CONTRATACOES` e `PNCP_MAX_DETAIL_CONTRATACOES`: limites operacionais opcionais. A listagem pode trazer até 300 contratações, mas o detalhamento de itens/resultados é limitado a 60 por pesquisa para evitar estouro de tempo no Render.
+- `MAX_LEADS`, `PNCP_MAX_CONTRATACOES` e `PNCP_MAX_DETAIL_CONTRATACOES`: limites operacionais opcionais. O padrão geral é de até 300 contratações listadas e 60 detalhadas; para escopo federal, os limites são reduzidos para 100 listadas e 20 detalhadas por pesquisa, evitando que um lote federal bloqueie o serviço no Render. `PNCP_FEDERAL_MAX_CONTRATACOES` e `PNCP_FEDERAL_MAX_DETAIL_CONTRATACOES` ajustam esses limites.
 - `PNCP_MAX_IN_FLIGHT`: número máximo de chamadas PNCP simultâneas; padrão 2. `PNCP_CACHE_TTL_MS`: tempo de cache em memória para itens, resultados, histórico e resumos; padrão 10 minutos.
 - `MAX_SEARCH_DAYS`: limite do período informado pelo usuário; padrão de 730 dias (2 anos). O backend divide automaticamente o período em janelas de até 31 dias para consultar o PNCP.
 - Os logs do Render usam o prefixo `[NVIDIA]` para indicar se o resumo foi iniciado, concluído, retornou sem conteúdo ou caiu no resumo local de fallback. O `/api/health` também informa se `NVIDIA_API_KEY` está configurada.
-- `PNCP_UPDATE_MAX_PAGES`: páginas consultadas por janela na API de atualização; padrão 20.
+- `PNCP_UPDATE_MAX_PAGES`: limite máximo de páginas consultadas por janela na API de atualização. `PNCP_MAX_SEARCH_PAGES` aplica um teto de páginas para as fontes de contratação e tem padrão 2, reduzindo o tempo de resposta sem ultrapassar o limite federal de contratos.
 - `PNCP_REQUEST_TIMEOUT_MS`: timeout de cada chamada ao PNCP, com nova tentativa automática em falhas transitórias; padrão 90000 ms.
 - `PNCP_PUBLICATION_FALLBACK`: mantém ativa a consulta complementar à rota `/v1/contratacoes/publicacao` quando a rota de atualização estiver instável; padrão `true`.
 - `PNCP_FALLBACK_ON_TIMEOUT`: permite tentar a outra fonte depois de timeout/falha de rede; padrão `false`, evitando esperar duas vezes quando o PNCP está indisponível. Ative apenas se a fonte alternativa for necessária.
@@ -36,7 +36,7 @@ Abra `http://localhost:3000`.
 - `PNCP_PRIMARY_SOURCE`: fonte consultada primeiro; padrão `publicacao`, mais adequada para pesquisas históricas. Use `atualizacao` somente se precisar priorizar alterações recentes.
 - `PNCP_MAX_FAILED_WINDOWS`: número de janelas consecutivas que podem falhar antes de interromper uma pesquisa extensa; padrão 1. Resultados já obtidos são preservados.
 - `MAX_ACTIVE_SEARCHES`: quantidade de pesquisas simultâneas permitidas no serviço; padrão 1, evitando que várias consultas concorrentes provoquem limite de requisições no PNCP.
-- `NVIDIA_CONCURRENCY`: quantidade de resumos NVIDIA simultâneos; padrão 2. `SEARCH_JOB_TTL_MS`: tempo de retenção dos resultados das pesquisas assíncronas; padrão 1 hora.
+- `NVIDIA_CONCURRENCY`: quantidade de resumos NVIDIA simultâneos; padrão 2. `NVIDIA_REASONING_BUDGET=0` desativa o orçamento de raciocínio do Nemotron para priorizar a frase final; o backend também aceita respostas compatíveis que usem `message.content`, `choices[].text` ou `message.reasoning_content`. `SEARCH_JOB_TTL_MS`: tempo de retenção dos resultados das pesquisas assíncronas; padrão 1 hora.
 - `IBGE_API_BASE_URL`: base usada pelo backend para carregar municípios conforme a UF selecionada; padrão `https://servicodados.ibge.gov.br/api/v1/localidades/estados`.
 
 O webhook da planilha deve aceitar o lote enviado pela aplicação. Cada lead contém fornecedor, identificação, objeto, classificação, ocorrência, resumo da IA, órgão, data e link do PNCP. A implementação do webhook pode fazer `upsert` usando o campo `id`.
