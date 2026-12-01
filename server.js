@@ -25,6 +25,7 @@ function envNumber(name, fallback, minimum = 0) {
 const PORT = Math.min(65535, envNumber("PORT", 3000, 1));
 const PNCP_API_BASE_URL = (env("PNCP_API_BASE_URL", "PNCP_API_URL") || "https://pncp.gov.br/api/consulta").replace(/\/+$/, "");
 const PNCP_DATA_API_BASE_URL = (env("PNCP_DATA_API_BASE_URL", "PNCP_API_DATA_BASE_URL") || `${new URL(PNCP_API_BASE_URL).origin}/api/pncp/v1`).replace(/\/+$/, "");
+const PNCP_PORTAL_API_BASE_URL = (env("PNCP_PORTAL_API_BASE_URL", "PNCP_SEARCH_API_BASE_URL") || `${new URL(PNCP_API_BASE_URL).origin}/api`).replace(/\/+$/, "");
 const NVIDIA_API_URL = env("NVIDIA_API_URL", "NVIDIA_API_BASE_URL") || "https://integrate.api.nvidia.com/v1/chat/completions";
 const NVIDIA_API_KEY = env("NVIDIA_API_KEY");
 const NVIDIA_MODEL = env("NVIDIA_MODEL") || "meta/llama-3.1-8b-instruct";
@@ -45,6 +46,11 @@ const PNCP_MAX_SEARCH_PAGES = envNumber("PNCP_MAX_SEARCH_PAGES", 2, 1);
 const PNCP_FEDERAL_MAX_SEARCH_PAGES = envNumber("PNCP_FEDERAL_MAX_SEARCH_PAGES", 2, 1);
 const PNCP_PAGE_SIZE = Math.min(50, envNumber("PNCP_PAGE_SIZE", 50, 10));
 const PNCP_FEDERAL_PAGE_SIZE = Math.min(50, envNumber("PNCP_FEDERAL_PAGE_SIZE", 10, 10));
+const PNCP_FEDERAL_PORTAL_SEARCH = env("PNCP_FEDERAL_PORTAL_SEARCH") !== "false";
+const PNCP_FEDERAL_PORTAL_MAX_PAGES = envNumber("PNCP_FEDERAL_PORTAL_MAX_PAGES", 60, 1);
+const PNCP_FEDERAL_PORTAL_MAX_ITEMS = envNumber("PNCP_FEDERAL_PORTAL_MAX_ITEMS", 1800, 1);
+const PNCP_PORTAL_PAGE_SIZE = Math.min(50, envNumber("PNCP_PORTAL_PAGE_SIZE", 30, 10));
+const PNCP_PORTAL_SEARCH_TIMEOUT_MS = envNumber("PNCP_PORTAL_SEARCH_TIMEOUT_MS", 15000, 10000);
 const PNCP_REQUEST_TIMEOUT_MS = envNumber("PNCP_REQUEST_TIMEOUT_MS", 90000, 30000);
 const PNCP_SOURCE_ATTEMPTS = envNumber("PNCP_SOURCE_ATTEMPTS", 2, 1);
 const PNCP_PUBLICATION_FALLBACK = env("PNCP_PUBLICATION_FALLBACK") !== "false";
@@ -484,22 +490,124 @@ function getContractIdentity(contract) {
   return { cnpj, ano: String(ano), sequencial: String(sequencial) };
 }
 
-async function fetchPaginated(pathname, params, { pageSize = 50, maxPages = 10, maxItems = Infinity, baseUrl = PNCP_API_BASE_URL, timeoutMs = PNCP_REQUEST_TIMEOUT_MS, attempts = 2 } = {}) {
+async function fetchPaginated(pathname, params, {
+  pageSize = 50,
+  maxPages = 10,
+  maxItems = Infinity,
+  baseUrl = PNCP_API_BASE_URL,
+  timeoutMs = PNCP_REQUEST_TIMEOUT_MS,
+  attempts = 2,
+  pageParam = "pagina",
+  pageSizeParam = "tamanhoPagina",
+  preferredKeys = []
+} = {}) {
   const output = [];
   for (let page = 1; page <= maxPages && output.length < maxItems; page += 1) {
     const url = makeUrl(baseUrl, pathname, {
       ...params,
-      pagina: page,
-      tamanhoPagina: pageSize
+      [pageParam]: page,
+      [pageSizeParam]: pageSize
     });
     const { body } = await pncpRequest(url, { timeoutMs, attempts });
-    const rows = asList(body);
+    const rows = asList(body, preferredKeys);
     output.push(...rows);
 
     const total = Number(firstValue(body, ["totalRegistros", "total", "totalElements", "count"]));
     if (!rows.length || (total && output.length >= total) || rows.length < pageSize) break;
   }
   return output.slice(0, maxItems);
+}
+
+function yearsInRange(dataInicial, dataFinal) {
+  const startYear = Number(dataInicial.slice(0, 4));
+  const endYear = Number(dataFinal.slice(0, 4));
+  return Array.from({ length: endYear - startYear + 1 }, (_, index) => startYear + index);
+}
+
+function portalSearchContract(item) {
+  if (!item || typeof item !== "object") return null;
+  const itemUrl = String(item.item_url || "");
+  const identity = itemUrl.match(/\/compras\/(\d{14})\/(\d{4})\/(\d+)/);
+  const cnpj = cleanDigits(item.orgao_cnpj || identity?.[1]);
+  const ano = String(item.ano || identity?.[2] || "");
+  const sequencial = String(item.numero_sequencial || identity?.[3] || "");
+  if (!/^\d{14}$/.test(cnpj) || !/^\d{4}$/.test(ano) || !/^\d+$/.test(sequencial)) return null;
+
+  return {
+    numeroControlePNCP: String(item.numero_controle_pncp || `${cnpj}-1-${sequencial.padStart(6, "0")}/${ano}`),
+    anoCompra: ano,
+    sequencialCompra: sequencial,
+    cnpjOrgao: cnpj,
+    objetoCompra: String(item.description || item.title || "").trim(),
+    orgaoEntidade: {
+      cnpj,
+      razaoSocial: String(item.orgao_nome || "").trim(),
+      esferaId: String(item.esfera_id || "").trim().toUpperCase(),
+      poderId: String(item.poder_id || "").trim().toUpperCase()
+    },
+    unidadeOrgao: {
+      nomeUnidade: String(item.unidade_nome || "").trim(),
+      municipioNome: String(item.municipio_nome || "").trim(),
+      codigoIbge: String(item.codigo_ibge || "").trim(),
+      ufSigla: String(item.uf || "").trim().toUpperCase()
+    },
+    modalidadeId: Number(item.modalidade_licitacao_id || 0),
+    modalidadeNome: String(item.modalidade_licitacao_nome || "").trim(),
+    situacaoCompraId: item.situacao_id,
+    situacaoCompraNome: String(item.situacao_nome || "").trim(),
+    dataPublicacaoPncp: item.data_publicacao_pncp || null,
+    dataAberturaProposta: item.data_inicio_vigencia || null,
+    dataEncerramentoProposta: item.data_fim_vigencia || null,
+    valorTotalEstimado: item.valor_global,
+    existeResultado: item.tem_resultado,
+    linkSistemaOrigem: itemUrl ? `https://pncp.gov.br${itemUrl}` : ""
+  };
+}
+
+function contractPublishedInRange(contract, dataInicial, dataFinal) {
+  const published = String(contract?.dataPublicacaoPncp || "").slice(0, 10);
+  return published >= dataInicial && published <= dataFinal;
+}
+
+async function fetchFederalPortalSearchContracts(filters) {
+  const years = yearsInRange(filters.dataInicial, filters.dataFinal);
+  const status = filters.status === "a_receber" ? "recebendo_proposta" : "encerradas";
+  const contracts = [];
+  let pages = 0;
+
+  for (const year of years) {
+    const term = `${filters.palavraChave || "pregao"} ${year}`.trim();
+    const params = {
+      q: term,
+      tipos_documento: "edital",
+      ordenacao: "-data",
+      status,
+      esferas: "F",
+      modalidades: filters.modalidade === "todos" ? String(PNCP_MODALIDADE_PREGAO_ELETRONICO) : filters.modalidade
+    };
+    const rows = await fetchPaginated("/search/", params, {
+      pageSize: PNCP_PORTAL_PAGE_SIZE,
+      maxPages: PNCP_FEDERAL_PORTAL_MAX_PAGES,
+      maxItems: PNCP_FEDERAL_PORTAL_MAX_ITEMS,
+      baseUrl: PNCP_PORTAL_API_BASE_URL,
+      timeoutMs: PNCP_PORTAL_SEARCH_TIMEOUT_MS,
+      attempts: 2,
+      pageSizeParam: "tam_pagina",
+      preferredKeys: ["items"]
+    });
+    pages += Math.ceil(rows.length / PNCP_PORTAL_PAGE_SIZE);
+    contracts.push(...rows.map(portalSearchContract).filter(Boolean));
+    console.log(`[PNCP] busca federal portal-search ano=${year} termo=${JSON.stringify(term)} registros=${rows.length}`);
+  }
+
+  const unique = new Map();
+  for (const contract of contracts) {
+    if (!contractPublishedInRange(contract, filters.dataInicial, filters.dataFinal)) continue;
+    const key = String(contract.numeroControlePNCP || JSON.stringify(contract));
+    unique.set(key, contract);
+  }
+  console.log(`[PNCP] busca federal portal-search concluída paginas=${pages} contratosNoPeriodo=${unique.size}`);
+  return [...unique.values()];
 }
 
 async function fetchItems(identity, contract) {
@@ -947,9 +1055,21 @@ async function searchPncp(filters) {
   let failedWindows = 0;
   const ranges = splitDateRange(filters.dataInicial, filters.dataFinal);
   const startedAt = Date.now();
-  console.log(`[PNCP] pesquisa iniciada escopo=${filters.escopo} uf=${filters.uf || "federal"} janelas=${ranges.length}`);
+  const useFederalPortalSearch = filters.escopo === "federal"
+    && PNCP_FEDERAL_PORTAL_SEARCH
+    && filters.status !== "a_receber";
+  console.log(`[PNCP] pesquisa iniciada escopo=${filters.escopo} uf=${filters.uf || "federal"} janelas=${useFederalPortalSearch ? "portal-search" : ranges.length}`);
 
-  for (const range of ranges) {
+  if (useFederalPortalSearch) {
+    try {
+      contracts.push(...await fetchFederalPortalSearchContracts(filters));
+    } catch (error) {
+      lastWindowError = error;
+      console.warn(`[PNCP] portal-search federal indisponível: ${error.message}; usando consulta por janelas.`);
+    }
+  }
+
+  for (const range of useFederalPortalSearch && contracts.length ? [] : ranges) {
     const windowStartedAt = Date.now();
     try {
       const { contracts: windowContracts, errors } = await fetchContractsForWindow(filters, range);
@@ -993,6 +1113,7 @@ async function searchPncp(filters) {
   const eligibleContracts = [...uniqueContracts.values()]
     .filter((contract) => purchaseHasResultOrIsFinished(contract) && contractMatchesFilters(contract, filters))
     .slice(0, searchContractLimits(filters).maxDetail);
+  console.log(`[PNCP] contratos filtrados escopo=${filters.escopo} brutos=${uniqueContracts.size} elegiveis=${eligibleContracts.length}`);
 
   const contractResults = await mapWithConcurrency(eligibleContracts, 3, async (contract) => {
     const identity = getContractIdentity(contract);
@@ -1247,6 +1368,10 @@ app.get("/api/health", (_req, res) => {
       pncpFederalMaxSearchPages: PNCP_FEDERAL_MAX_SEARCH_PAGES,
       pncpPageSize: PNCP_PAGE_SIZE,
       pncpFederalPageSize: PNCP_FEDERAL_PAGE_SIZE,
+      pncpFederalPortalSearch: PNCP_FEDERAL_PORTAL_SEARCH,
+      pncpFederalPortalMaxPages: PNCP_FEDERAL_PORTAL_MAX_PAGES,
+      pncpFederalPortalMaxItems: PNCP_FEDERAL_PORTAL_MAX_ITEMS,
+      pncpPortalPageSize: PNCP_PORTAL_PAGE_SIZE,
       pncpSourceAttempts: PNCP_SOURCE_ATTEMPTS,
       pncpMaxDetailContracts: PNCP_MAX_DETAIL_CONTRATACOES,
       pncpMaxSearchPages: PNCP_MAX_SEARCH_PAGES,
