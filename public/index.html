@@ -367,13 +367,13 @@
         }
       }
 
-      function renderLeads(nextLeads = []) {
+      function renderLeads(nextLeads = [], emptyMessage = '') {
         leads = Array.isArray(nextLeads) ? nextLeads : [];
         document.querySelector('#metricLeads').textContent = leads.length;
         document.querySelector('#leadsCount').textContent = leads.length ? `${leads.length} oportunidade${leads.length === 1 ? '' : 's'} encontrada${leads.length === 1 ? '' : 's'}` : 'Nenhum lead no período';
 
         if (!leads.length) {
-          body.innerHTML = '<tr><td colspan="5"><div class="empty"><strong>Nenhum lead encontrado ainda.</strong>Faça uma pesquisa para carregar fornecedores não vencedores.</div></td></tr>';
+          body.innerHTML = `<tr><td colspan="5"><div class="empty"><strong>Nenhum fornecedor não vencedor identificado.</strong><span class="empty-message">${escapeHtml(emptyMessage || 'Faça uma pesquisa para consultar fornecedores não vencedores no PNCP.')}</span></div></td></tr>`;
           return;
         }
 
@@ -412,15 +412,19 @@
       const wait = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 
       async function waitForSearch(jobId) {
-        for (let attempt = 0; attempt < 240; attempt += 1) {
+        for (let attempt = 0; attempt < 1200; attempt += 1) {
           const response = await fetch(`/api/buscar/status/${encodeURIComponent(jobId)}`);
           const data = await response.json();
           if (!response.ok || !data.ok) throw new Error(data.error || 'Não foi possível consultar o andamento da pesquisa.');
           if (data.status === 'completed') return data.result;
-          button.textContent = data.status === 'queued' ? 'Aguardando pesquisa…' : 'Consultando PNCP…';
-          await wait(1500);
+          const message = data.progresso?.mensagem || (data.status === 'queued' ? 'Pesquisa na fila…' : 'Consultando PNCP…');
+          const emptyMessage = body.querySelector('.empty-message');
+          if (emptyMessage) emptyMessage.textContent = message;
+          document.querySelector('#leadsCount').textContent = message;
+          button.textContent = data.progresso?.etapa === 'ia' ? 'Resumindo leads…' : data.progresso?.etapa === 'integracoes' ? 'Salvando resultados…' : 'Consultando PNCP…';
+          await wait(3000);
         }
-        throw new Error('A pesquisa excedeu o tempo esperado. Consulte novamente em alguns instantes.');
+        throw new Error('A pesquisa continua em andamento no servidor. Atualize os leads daqui a alguns minutos.');
       }
 
       form.addEventListener('submit', async event => {
@@ -432,12 +436,14 @@
           const response = await fetch('/api/buscar/async', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
           const accepted = await response.json();
           if (!response.ok || !accepted.ok) throw new Error(accepted.error || 'Não foi possível iniciar a pesquisa.');
+          renderLeads([], 'Pesquisa iniciada; aguardando o primeiro status do PNCP…');
           const data = await waitForSearch(accepted.jobId);
-          renderLeads(data.leads || []);
+          renderLeads(data.leads || [], data.diagnostico?.mensagem || 'A pesquisa terminou sem um diagnóstico detalhado.');
           updateCoverageMetric(data.filtros || payload);
           document.querySelector('#metricUpdated').textContent = 'Agora';
           showToast(`${data.total || 0} lead${data.total === 1 ? '' : 's'} encontrado${data.total === 1 ? '' : 's'}.`);
         } catch (error) {
+          renderLeads([], `A pesquisa não foi concluída: ${error.message}`);
           showToast(error.message, true);
         } finally {
           button.disabled = false;

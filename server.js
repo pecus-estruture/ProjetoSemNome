@@ -65,6 +65,7 @@ const PNCP_MAX_IN_FLIGHT = envNumber("PNCP_MAX_IN_FLIGHT", 2, 1);
 const PNCP_CACHE_TTL_MS = envNumber("PNCP_CACHE_TTL_MS", 600000, 0);
 const PNCP_PRIMARY_SOURCE = env("PNCP_PRIMARY_SOURCE") === "atualizacao" ? "atualizacao" : "publicacao";
 const PNCP_MAX_FAILED_WINDOWS = envNumber("PNCP_MAX_FAILED_WINDOWS", 1, 1);
+const PNCP_HTTP_USER_AGENT = env("PNCP_HTTP_USER_AGENT") || "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MAX_ACTIVE_SEARCHES = envNumber("MAX_ACTIVE_SEARCHES", 1, 1);
 const NVIDIA_CONCURRENCY = envNumber("NVIDIA_CONCURRENCY", 2, 1);
 const NVIDIA_REASONING_BUDGET = envNumber("NVIDIA_REASONING_BUDGET", 0, 0);
@@ -297,7 +298,15 @@ async function reservePncpSlot() {
 async function pncpRequest(url, { timeoutMs = PNCP_REQUEST_TIMEOUT_MS, attempts = 2 } = {}) {
   await reservePncpSlot();
   try {
-    return await requestWithRetry(url, {}, timeoutMs, attempts);
+    return await requestWithRetry(url, {
+      headers: {
+        Accept: "application/json",
+        "Accept-Encoding": "gzip",
+        "User-Agent": PNCP_HTTP_USER_AGENT,
+        Referer: PNCP_HTTP_REFERER,
+        "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7"
+      }
+    }, timeoutMs, attempts);
   } catch (error) {
     if (error.status === 429) {
       pncpRateLimitUntil = Date.now() + Math.max(PNCP_RATE_LIMIT_COOLDOWN_MS, error.retryAfterMs || 0);
@@ -1049,7 +1058,32 @@ async function summarizeWithNvidia(lead) {
   }
 }
 
-async function searchPncp(filters) {
+function buildSearchDiagnostic(stats, hasSupplierFilter) {
+  if (stats.leads > 0) {
+    return `Identificados ${stats.leads} fornecedor(es) não vencedor(es) em ${stats.resultados} resultado(s) estruturado(s) do PNCP.`;
+  }
+  if (!stats.contratosEncontrados) {
+    return "O PNCP não retornou contratações para os filtros e o período informados.";
+  }
+  if (!stats.contratosElegiveis) {
+    return `O PNCP retornou ${stats.contratosEncontrados} contratação(ões), mas nenhuma tinha resultado ou encerramento compatível com a pesquisa.`;
+  }
+  if (stats.falhasResultados || stats.falhasDetalhamento) {
+    return `O PNCP encontrou ${stats.contratosElegiveis} contratação(ões) elegível(is), mas houve falha ao detalhar ${stats.falhasDetalhamento} contratação(ões) e ${stats.falhasResultados} consulta(s) de resultados. A lista pode estar incompleta; tente novamente.`;
+  }
+  if (!stats.resultados) {
+    return `O PNCP encontrou ${stats.contratosElegiveis} contratação(ões) e ${stats.itens} item(ns), mas não retornou registros estruturados de resultado para esses itens.`;
+  }
+  if (!stats.naoVencedores) {
+    return `O PNCP retornou ${stats.resultados} registro(s) de resultado, mas nenhum identificou 2º/3º lugar ou ocorrência de inabilitação, desclassificação, eliminação ou rejeição.`;
+  }
+  if (hasSupplierFilter && stats.leadsAntesFiltroFornecedor > 0) {
+    return `Foram identificados ${stats.leadsAntesFiltroFornecedor} fornecedor(es) não vencedor(es), mas nenhum corresponde ao filtro de fornecedor informado.`;
+  }
+  return "Nenhum fornecedor não vencedor foi identificado nos registros consultados do PNCP.";
+}
+
+async function searchPncp(filters, onProgress = () => {}) {
   const contracts = [];
   let lastWindowError;
   let failedWindows = 0;
@@ -1059,6 +1093,7 @@ async function searchPncp(filters) {
     && PNCP_FEDERAL_PORTAL_SEARCH
     && filters.status !== "a_receber";
   console.log(`[PNCP] pesquisa iniciada escopo=${filters.escopo} uf=${filters.uf || "federal"} janelas=${useFederalPortalSearch ? "portal-search" : ranges.length}`);
+  onProgress({ etapa: "contratos", mensagem: "Consultando contratações no PNCP…" });
 
   if (useFederalPortalSearch) {
     try {
@@ -1069,7 +1104,13 @@ async function searchPncp(filters) {
     }
   }
 
-  for (const range of useFederalPortalSearch && contracts.length ? [] : ranges) {
+  const fallbackRanges = filters.escopo === "federal" ? [...ranges].reverse() : ranges;
+  const rangesToFetch = useFederalPortalSearch && contracts.length ? [] : fallbackRanges;
+  for (const [rangeIndex, range] of rangesToFetch.entries()) {
+    onProgress({
+      etapa: "contratos",
+      mensagem: `Consultando janela ${rangeIndex + 1}/${rangesToFetch.length} no PNCP (${range.dataInicial} a ${range.dataFinal})…`
+    });
     const windowStartedAt = Date.now();
     try {
       const { contracts: windowContracts, errors } = await fetchContractsForWindow(filters, range);
@@ -1114,42 +1155,78 @@ async function searchPncp(filters) {
     .filter((contract) => purchaseHasResultOrIsFinished(contract) && contractMatchesFilters(contract, filters))
     .slice(0, searchContractLimits(filters).maxDetail);
   console.log(`[PNCP] contratos filtrados escopo=${filters.escopo} brutos=${uniqueContracts.size} elegiveis=${eligibleContracts.length}`);
+  onProgress({ etapa: "detalhamento", mensagem: `PNCP encontrou ${eligibleContracts.length} contratação(ões) elegível(is); consultando itens e resultados…` });
 
+  const detailStats = { contracts: 0, items: 0, itemsWithResults: 0, results: 0, losingResults: 0, detailFailures: 0, resultFailures: 0 };
+  let completedContracts = 0;
   const contractResults = await mapWithConcurrency(eligibleContracts, 3, async (contract) => {
     const identity = getContractIdentity(contract);
-    if (!identity) return [];
-
     try {
+      if (!identity) {
+        detailStats.detailFailures += 1;
+        console.warn(`[PNCP] contratação sem identidade: ${firstValue(contract, ["numeroControlePNCP", "id"]) || "controle ausente"}`);
+        return [];
+      }
       const items = await fetchItems(identity, contract);
+      detailStats.contracts += 1;
+      detailStats.items += items.length;
       const itemCandidates = items.filter((item) => item && item.temResultado !== false && itemMatchesFilters(item, contract, filters));
       const itemResults = await mapWithConcurrency(itemCandidates, 4, async (item) => {
         try {
           const results = await fetchResults(identity, item);
           return { item, results };
         } catch (error) {
+          detailStats.resultFailures += 1;
           console.warn(`Resultados do item indisponíveis (${identity.sequencial}/${firstValue(item, ["numeroItem"])}):`, error.message);
           return { item, results: [] };
         }
       });
+      detailStats.itemsWithResults += itemResults.filter((entry) => entry.results.length > 0).length;
+      detailStats.results += itemResults.reduce((count, entry) => count + entry.results.length, 0);
 
       if (!contractStatusMatchesWithItems(contract, filters.status, itemCandidates, itemResults)) return [];
 
       const losingRows = itemResults.flatMap(({ item, results }) => results.filter(isLosingResult).map((result) => ({ item, result })));
+      detailStats.losingResults += losingRows.length;
       if (!losingRows.length) return [];
       const needsHistory = losingRows.some(({ result }) => !resultStatus(result) && !resultClassification(result));
       const history = needsHistory ? await fetchHistory(identity) : [];
       return losingRows.map(({ item, result }) => toLead(contract, identity, item, result, history));
     } catch (error) {
-      console.warn(`Contratação ${identity.sequencial} indisponível:`, error.message);
+      detailStats.detailFailures += 1;
+      console.warn(`Contratação ${identity?.sequencial || "sem identidade"} indisponível:`, error.message);
       return [];
+    } finally {
+      completedContracts += 1;
+      onProgress({
+        etapa: "detalhamento",
+        mensagem: `Detalhando contratações PNCP: ${completedContracts}/${eligibleContracts.length} concluídas…`
+      });
     }
   });
 
   const unique = new Map();
   for (const lead of contractResults.flat()) unique.set(lead.id, lead);
-  return [...unique.values()]
+  const leadsBeforeSupplierFilter = [...unique.values()];
+  const matchedLeads = leadsBeforeSupplierFilter
     .filter((lead) => matchesTextFilter(`${lead.fornecedor} ${lead.cnpj}`, filters.fornecedor))
     .slice(0, MAX_LEADS);
+  const diagnostico = {
+    contratosEncontrados: uniqueContracts.size,
+    contratosElegiveis: eligibleContracts.length,
+    contratosDetalhados: detailStats.contracts,
+    itens: detailStats.items,
+    itensComResultado: detailStats.itemsWithResults,
+    resultados: detailStats.results,
+    naoVencedores: detailStats.losingResults,
+    falhasDetalhamento: detailStats.detailFailures,
+    falhasResultados: detailStats.resultFailures,
+    leadsAntesFiltroFornecedor: leadsBeforeSupplierFilter.length,
+    leads: matchedLeads.length
+  };
+  diagnostico.mensagem = buildSearchDiagnostic(diagnostico, Boolean(filters.fornecedor));
+  console.log(`[PNCP] detalhamento concluído contratos=${diagnostico.contratosDetalhados}/${diagnostico.contratosElegiveis} itens=${diagnostico.itens} itensComResultado=${diagnostico.itensComResultado} resultados=${diagnostico.resultados} naoVencedores=${diagnostico.naoVencedores} falhasDetalhamento=${diagnostico.falhasDetalhamento} falhasResultados=${diagnostico.falhasResultados} leads=${diagnostico.leads}`);
+  return { leads: matchedLeads, diagnostico };
 }
 
 async function sendToGoogleSheets(filters, leads) {
@@ -1247,13 +1324,15 @@ function acquireAsyncSearchSlot(_req, res, next) {
   return next();
 }
 
-async function executeSearch(filters) {
-  const rawLeads = await searchPncp(filters);
+async function executeSearch(filters, onProgress = () => {}) {
+  const { leads: rawLeads, diagnostico } = await searchPncp(filters, onProgress);
+  onProgress({ etapa: "ia", mensagem: `Preparando resumo de ${rawLeads.length} lead(s)…` });
   const leads = await mapWithConcurrency(rawLeads, NVIDIA_CONCURRENCY, async (lead) => ({
     ...lead,
     resumoIA: await summarizeWithNvidia(lead)
   }));
 
+  onProgress({ etapa: "integracoes", mensagem: "Salvando resultados nas integrações configuradas…" });
   const [sheetsResult, telegramResult] = await Promise.allSettled([
     sendToGoogleSheets(filters, leads),
     sendToTelegram(filters, leads)
@@ -1264,7 +1343,7 @@ async function executeSearch(filters) {
     telegram: telegramResult.status === "fulfilled" ? telegramResult.value : { sent: false, error: telegramResult.reason.message }
   };
 
-  return { ok: true, filtros: filters, total: leads.length, leads, integracoes: integration };
+  return { ok: true, filtros: filters, total: leads.length, leads, diagnostico, integracoes: integration };
 }
 
 async function handleSearch(req, res, next) {
@@ -1285,6 +1364,7 @@ async function handleAsyncSearch(req, res, next) {
       status: "queued",
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
+      progresso: { etapa: "fila", mensagem: "Pesquisa na fila…" },
       result: null,
       error: null
     };
@@ -1294,8 +1374,13 @@ async function handleAsyncSearch(req, res, next) {
       job.status = "running";
       job.updatedAt = new Date().toISOString();
       try {
-        job.result = await executeSearch(filters);
+        job.progresso = { etapa: "contratos", mensagem: "Iniciando consulta ao PNCP…" };
+        job.result = await executeSearch(filters, (progresso) => {
+          job.progresso = progresso;
+          job.updatedAt = new Date().toISOString();
+        });
         job.status = "completed";
+        job.progresso = { etapa: "concluida", mensagem: "Pesquisa concluída." };
       } catch (error) {
         job.error = { status: error.status || 500, message: error.message || "Erro interno do servidor." };
         job.status = "failed";
@@ -1326,6 +1411,7 @@ function getSearchJob(req, res) {
     status: job.status,
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
+    progresso: job.progresso,
     ...(job.status === "completed" ? { result: job.result } : {})
   });
 }
@@ -1372,6 +1458,7 @@ app.get("/api/health", (_req, res) => {
       pncpFederalPortalMaxPages: PNCP_FEDERAL_PORTAL_MAX_PAGES,
       pncpFederalPortalMaxItems: PNCP_FEDERAL_PORTAL_MAX_ITEMS,
       pncpPortalPageSize: PNCP_PORTAL_PAGE_SIZE,
+      pncpBrowserHeaders: Boolean(PNCP_HTTP_USER_AGENT && PNCP_HTTP_REFERER),
       pncpSourceAttempts: PNCP_SOURCE_ATTEMPTS,
       pncpMaxDetailContracts: PNCP_MAX_DETAIL_CONTRATACOES,
       pncpMaxSearchPages: PNCP_MAX_SEARCH_PAGES,

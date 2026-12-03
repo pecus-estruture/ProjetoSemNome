@@ -35,13 +35,15 @@ Abra `http://localhost:3000`.
 - `PNCP_MIN_INTERVAL_MS`: intervalo mínimo entre o início de chamadas ao PNCP; padrão 250 ms.
 - `PNCP_RATE_LIMIT_COOLDOWN_MS`: pausa aplicada depois de uma resposta HTTP 429 do PNCP; padrão 10000 ms.
 - `PNCP_PRIMARY_SOURCE`: fonte consultada primeiro; padrão `publicacao`, mais adequada para pesquisas históricas. Use `atualizacao` somente se precisar priorizar alterações recentes.
-- `PNCP_RETRY_429`: repete uma vez as respostas 429 respeitando o intervalo informado pelo servidor; padrão `true`. `PNCP_HTTP_REFERER` define o referenciador enviado junto com `Accept`, `Accept-Encoding` e `User-Agent` para reduzir falsos bloqueios do WAF.
+- `PNCP_RETRY_429`: repete uma vez as respostas 429 respeitando o intervalo informado pelo servidor; padrão `true`. `PNCP_HTTP_REFERER` e `PNCP_HTTP_USER_AGENT` definem os cabeçalhos de navegador enviados às APIs do PNCP para reduzir bloqueios do WAF.
 - `PNCP_MAX_FAILED_WINDOWS`: número de janelas consecutivas que podem falhar antes de interromper uma pesquisa extensa; padrão 1. Resultados já obtidos são preservados.
 - `MAX_ACTIVE_SEARCHES`: quantidade de pesquisas simultâneas permitidas no serviço; padrão 1, evitando que várias consultas concorrentes provoquem limite de requisições no PNCP.
 - `NVIDIA_CONCURRENCY`: quantidade de resumos NVIDIA simultâneos; padrão 2. `NVIDIA_REASONING_BUDGET=0` desativa o orçamento de raciocínio do Nemotron para priorizar a frase final; o backend também aceita respostas compatíveis que usem `message.content`, `choices[].text` ou `message.reasoning_content`. `SEARCH_JOB_TTL_MS`: tempo de retenção dos resultados das pesquisas assíncronas; padrão 1 hora.
 - `IBGE_API_BASE_URL`: base usada pelo backend para carregar municípios conforme a UF selecionada; padrão `https://servicodados.ibge.gov.br/api/v1/localidades/estados`.
 
 A camada de transporte aplica padrões de tolerância observados nos clientes públicos [AnxietyLab/pncp-cli](https://github.com/AnxietyLab/pncp-cli) e [LicitaFlow](https://github.com/Enzo47961/licitaflow-licitacoes): headers compatíveis com o portal, detecção de página HTML do WAF, backoff para falhas transitórias, cache/deduplicação já existente no SaaS e páginas menores quando o escopo federal é consultado. O código do SaaS continua em Node.js e consulta somente as APIs públicas oficiais do PNCP.
+
+Pesquisas assíncronas mostram no painel a etapa atual, estendem a espera para consultas longas e retornam diagnóstico dos contratos, itens, resultados, não vencedores e falhas de detalhamento. Um resultado vazio significa que a consulta pública não identificou um fornecedor perdedor pelos critérios de classificação/ocorrência configurados; não significa que nenhum contrato foi encontrado.
 
 O webhook da planilha deve aceitar o lote enviado pela aplicação. Cada lead contém fornecedor, identificação, objeto, classificação, ocorrência, resumo da IA, órgão, data e link do PNCP. A implementação do webhook pode fazer `upsert` usando o campo `id`.
 
