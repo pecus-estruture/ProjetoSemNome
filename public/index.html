@@ -384,10 +384,19 @@
           const summary = field(lead, 'resumoIA', 'aiSummary', 'resumo') || occurrence;
           const cnpj = field(lead, 'cnpj', 'niFornecedor');
           const classification = field(lead, 'classificacao', 'classification');
+          const evidence = field(lead, 'evidenciaDocumento');
+          const evidenceDocument = field(lead, 'documentoFonte');
+          const evidencePage = field(lead, 'documentoPagina');
+          const rawEvidenceUrl = field(lead, 'linkDocumento');
+          let evidenceUrl = '';
+          try {
+            const parsedEvidenceUrl = new URL(rawEvidenceUrl);
+            if (parsedEvidenceUrl.protocol === 'https:' && parsedEvidenceUrl.hostname === 'pncp.gov.br') evidenceUrl = parsedEvidenceUrl.href;
+          } catch {}
           return `<tr>
             <td><span class="supplier">${escapeHtml(supplier)}</span>${cnpj ? `<span class="subtle">${escapeHtml(cnpj)}</span>` : ''}</td>
             <td>${escapeHtml(object)}<span class="subtle">${escapeHtml(field(lead, 'orgao', 'agency') || 'Órgão não informado')} · ${escapeHtml(field(lead, 'cidade', 'municipioNome', 'esfera') || field(lead, 'uf') || 'Local não informado')} · ${escapeHtml(dateLabel(field(lead, 'dataPublicacao', 'publishedAt')))}</span></td>
-            <td><span class="tag">${escapeHtml(classification ? `${classification}º lugar` : 'Não vencedor')}</span><span class="subtle">${escapeHtml(occurrence)}</span></td>
+            <td><span class="tag">${escapeHtml(classification ? `${classification}º lugar` : 'Não vencedor')}</span><span class="subtle">${escapeHtml(occurrence)}</span>${evidence ? `<span class="subtle">Evidência: “${escapeHtml(evidence)}”</span>` : ''}${evidenceUrl ? `<a class="subtle" href="${escapeHtml(evidenceUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(evidenceDocument || 'Documento PNCP')}${evidencePage ? ` · página ${escapeHtml(evidencePage)}` : ''}</a>` : ''}</td>
             <td class="ai-summary">${escapeHtml(summary)}</td>
             <td><button class="secondary-button" data-copy-index="${index}" type="button">Copiar abordagem</button></td>
           </tr>`;
@@ -421,7 +430,7 @@
           const emptyMessage = body.querySelector('.empty-message');
           if (emptyMessage) emptyMessage.textContent = message;
           document.querySelector('#leadsCount').textContent = message;
-          button.textContent = data.progresso?.etapa === 'ia' ? 'Resumindo leads…' : data.progresso?.etapa === 'integracoes' ? 'Salvando resultados…' : 'Consultando PNCP…';
+          button.textContent = data.progresso?.etapa === 'ia' ? 'Resumindo leads…' : data.progresso?.etapa === 'integracoes' ? 'Salvando resultados…' : data.progresso?.etapa === 'documentos' ? 'Lendo documentos…' : 'Consultando PNCP…';
           await wait(3000);
         }
         throw new Error('A pesquisa continua em andamento no servidor. Atualize os leads daqui a alguns minutos.');
@@ -472,7 +481,6 @@
     </script>
   </body>
 </html>
-
 
 
 

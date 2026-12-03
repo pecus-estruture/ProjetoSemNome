@@ -36,6 +36,7 @@ Abra `http://localhost:3000`.
 - `PNCP_RATE_LIMIT_COOLDOWN_MS`: pausa aplicada depois de uma resposta HTTP 429 do PNCP; padrão 10000 ms.
 - `PNCP_PRIMARY_SOURCE`: fonte consultada primeiro; padrão `publicacao`, mais adequada para pesquisas históricas. Use `atualizacao` somente se precisar priorizar alterações recentes.
 - `PNCP_RETRY_429`: repete uma vez as respostas 429 respeitando o intervalo informado pelo servidor; padrão `true`. `PNCP_HTTP_REFERER` e `PNCP_HTTP_USER_AGENT` definem os cabeçalhos de navegador enviados às APIs do PNCP para reduzir bloqueios do WAF.
+- `PNCP_DOCUMENTS_ENABLED`: habilita a leitura dos anexos oficiais quando o resultado estruturado não identifica fornecedores não vencedores. O serviço prioriza atas, relatórios de julgamento/disputa, resultados e documentos de propostas; baixa ZIP/PDF/DOCX/TXT, extrai texto pesquisável e pede à NVIDIA apenas fornecedor, colocação/ocorrência e citação literal com página. `PNCP_DOCUMENTS_MAX_PER_SEARCH` (40), `PNCP_DOCUMENTS_MAX_PER_CONTRACT` (2), `PNCP_DOCUMENT_MAX_DOWNLOAD_BYTES` (20 MB), `PNCP_DOCUMENT_MAX_FILE_BYTES` (30 MB), `PNCP_DOCUMENT_MAX_PAGES` (100), `PNCP_DOCUMENT_MAX_TEXT_CHARS` (160 mil) e `PNCP_DOCUMENT_MAX_EXCERPTS` (10) limitam o trabalho por pesquisa/anexo.
 - `PNCP_MAX_FAILED_WINDOWS`: número de janelas consecutivas que podem falhar antes de interromper uma pesquisa extensa; padrão 1. Resultados já obtidos são preservados.
 - `MAX_ACTIVE_SEARCHES`: quantidade de pesquisas simultâneas permitidas no serviço; padrão 1, evitando que várias consultas concorrentes provoquem limite de requisições no PNCP.
 - `NVIDIA_CONCURRENCY`: quantidade de resumos NVIDIA simultâneos; padrão 2. `NVIDIA_REASONING_BUDGET=0` desativa o orçamento de raciocínio do Nemotron para priorizar a frase final; o backend também aceita respostas compatíveis que usem `message.content`, `choices[].text` ou `message.reasoning_content`. `SEARCH_JOB_TTL_MS`: tempo de retenção dos resultados das pesquisas assíncronas; padrão 1 hora.
@@ -43,7 +44,7 @@ Abra `http://localhost:3000`.
 
 A camada de transporte aplica padrões de tolerância observados nos clientes públicos [AnxietyLab/pncp-cli](https://github.com/AnxietyLab/pncp-cli) e [LicitaFlow](https://github.com/Enzo47961/licitaflow-licitacoes): headers compatíveis com o portal, detecção de página HTML do WAF, backoff para falhas transitórias, cache/deduplicação já existente no SaaS e páginas menores quando o escopo federal é consultado. O código do SaaS continua em Node.js e consulta somente as APIs públicas oficiais do PNCP.
 
-Pesquisas assíncronas mostram no painel a etapa atual, estendem a espera para consultas longas e retornam diagnóstico dos contratos, itens, resultados, não vencedores e falhas de detalhamento. Um resultado vazio significa que a consulta pública não identificou um fornecedor perdedor pelos critérios de classificação/ocorrência configurados; não significa que nenhum contrato foi encontrado.
+Pesquisas assíncronas mostram no painel a etapa atual, estendem a espera para consultas longas e retornam diagnóstico dos contratos, itens, resultados, anexos lidos, páginas analisadas, não vencedores e falhas de detalhamento. Leads extraídos de documentos guardam o trecho de evidência e um link direto à página do anexo no PNCP. PDF digitalizado sem camada de texto é sinalizado; esta versão não faz OCR.
 
 O webhook da planilha deve aceitar o lote enviado pela aplicação. Cada lead contém fornecedor, identificação, objeto, classificação, ocorrência, resumo da IA, órgão, data e link do PNCP. A implementação do webhook pode fazer `upsert` usando o campo `id`.
 
@@ -67,7 +68,6 @@ Configure as variáveis do `.env.example` no painel do Render. O código não de
 ## Workflow diário
 
 `.github/workflows/cron-diario.yml` roda às 10:00 UTC (07:00 em Brasília), envia `escopo=estado`, `UF=GO` e pesquisa o dia anterior pela rota protegida `/api/cron/buscar`. Se `CRON_SECRET` estiver definido no GitHub e no Render, o workflow envia o header `Authorization: Bearer ...`; a rota pública `/api/buscar` continua disponível para o dashboard.
-
 
 
 
