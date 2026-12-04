@@ -127,8 +127,8 @@ function validateSearchInput(body = {}) {
     throw httpError("UF deve conter exatamente duas letras.", 400);
   }
 
-  const cidade = String(body.cidade || "").trim();
-  const codigoMunicipioIbge = cleanDigits(body.codigoMunicipioIbge);
+  const cidade = escopo === "cidade" ? String(body.cidade || "").trim() : "";
+  const codigoMunicipioIbge = escopo === "cidade" ? cleanDigits(body.codigoMunicipioIbge) : "";
   if (escopo === "cidade" && !cidade && !codigoMunicipioIbge) {
     throw httpError("Informe a cidade ou o código IBGE para pesquisar por cidade.", 400);
   }
@@ -168,7 +168,7 @@ function validateSearchInput(body = {}) {
     modalidade: String(body.modalidade || PNCP_MODALIDADE_PREGAO_ELETRONICO).trim(),
     orgao: String(body.orgao || "").trim(),
     unidade: String(body.unidade || "").trim(),
-    esfera: String(body.esfera || "").trim(),
+    esfera: ({ federal: "F", estado: "E", cidade: "M" })[escopo],
     poder: String(body.poder || "").trim(),
     fonte: String(body.fonte || "").trim(),
     emendaParlamentar: String(body.emendaParlamentar || "").trim(),
@@ -590,33 +590,40 @@ function contractPublishedInRange(contract, dataInicial, dataFinal) {
 
 async function fetchFederalPortalSearchContracts(filters) {
   const years = yearsInRange(filters.dataInicial, filters.dataFinal);
-  const status = filters.status === "a_receber" ? "recebendo_proposta" : "encerradas";
+  const statuses = filters.status === "a_receber"
+    ? ["recebendo_proposta"]
+    : filters.status === "todos"
+      ? ["recebendo_proposta", "encerradas"]
+      : ["encerradas"];
   const contracts = [];
   let pages = 0;
 
   for (const year of years) {
-    const term = `${filters.palavraChave || "pregao"} ${year}`.trim();
-    const params = {
-      q: term,
-      tipos_documento: "edital",
-      ordenacao: "-data",
-      status,
-      esferas: "F",
-      modalidades: filters.modalidade === "todos" ? String(PNCP_MODALIDADE_PREGAO_ELETRONICO) : filters.modalidade
-    };
-    const rows = await fetchPaginated("/search/", params, {
-      pageSize: PNCP_PORTAL_PAGE_SIZE,
-      maxPages: PNCP_FEDERAL_PORTAL_MAX_PAGES,
-      maxItems: PNCP_FEDERAL_PORTAL_MAX_ITEMS,
-      baseUrl: PNCP_PORTAL_API_BASE_URL,
-      timeoutMs: PNCP_PORTAL_SEARCH_TIMEOUT_MS,
-      attempts: 2,
-      pageSizeParam: "tam_pagina",
-      preferredKeys: ["items"]
-    });
-    pages += Math.ceil(rows.length / PNCP_PORTAL_PAGE_SIZE);
-    contracts.push(...rows.map(portalSearchContract).filter(Boolean));
-    console.log(`[PNCP] busca federal portal-search ano=${year} termo=${JSON.stringify(term)} registros=${rows.length}`);
+    const terms = [filters.palavraChave, filters.modalidade === "6" ? "pregao" : "", String(year)].filter(Boolean);
+    const term = terms.join(" ");
+    for (const status of statuses) {
+      const params = {
+        q: term,
+        tipos_documento: "edital",
+        ordenacao: "-data",
+        status,
+        esferas: "F",
+        ...(filters.modalidade !== "todos" ? { modalidades: filters.modalidade } : {})
+      };
+      const rows = await fetchPaginated("/search/", params, {
+        pageSize: PNCP_PORTAL_PAGE_SIZE,
+        maxPages: PNCP_FEDERAL_PORTAL_MAX_PAGES,
+        maxItems: PNCP_FEDERAL_PORTAL_MAX_ITEMS,
+        baseUrl: PNCP_PORTAL_API_BASE_URL,
+        timeoutMs: PNCP_PORTAL_SEARCH_TIMEOUT_MS,
+        attempts: 2,
+        pageSizeParam: "tam_pagina",
+        preferredKeys: ["items"]
+      });
+      pages += Math.ceil(rows.length / PNCP_PORTAL_PAGE_SIZE);
+      contracts.push(...rows.map(portalSearchContract).filter(Boolean));
+      console.log(`[PNCP] busca federal portal-search ano=${year} status=${status} termo=${JSON.stringify(term)} registros=${rows.length}`);
+    }
   }
 
   const unique = new Map();
@@ -1185,7 +1192,7 @@ function pncpSearchParams(filters, range) {
     codigoModalidadeContratacao: filters.modalidade === "todos" ? PNCP_MODALIDADE_PREGAO_ELETRONICO : filters.modalidade,
     ...(hasFilterValue(filters.modoDisputa) ? { codigoModoDisputa: filters.modoDisputa } : {}),
     ...(filters.uf ? { uf: filters.uf } : {}),
-    ...(filters.codigoMunicipioIbge ? { codigoMunicipioIbge: filters.codigoMunicipioIbge } : {}),
+    ...(filters.escopo === "cidade" && filters.codigoMunicipioIbge ? { codigoMunicipioIbge: filters.codigoMunicipioIbge } : {}),
     ...(hasFilterValue(filters.orgao) && /^\d{14}$/.test(cleanDigits(filters.orgao)) ? { cnpj: cleanDigits(filters.orgao) } : {}),
     ...(hasFilterValue(filters.unidade) && !/\s/.test(filters.unidade) ? { codigoUnidadeAdministrativa: filters.unidade } : {})
   };
@@ -1290,7 +1297,10 @@ function sourceError(sourceResult) {
 function contractMatchesScope(contract, filters) {
   const contractUf = officialUf(contract);
 
-  if (filters.escopo === "estado") return contractUf === filters.uf && officialSphere(contract) === "E";
+  if (filters.escopo === "estado") {
+    const acceptedSpheres = filters.uf === "DF" ? ["E", "D"] : ["E"];
+    return contractUf === filters.uf && acceptedSpheres.includes(officialSphere(contract));
+  }
 
   if (filters.escopo === "cidade") {
     const contractIbge = officialMunicipalityCode(contract);
@@ -1298,7 +1308,7 @@ function contractMatchesScope(contract, filters) {
     const contractCity = normalizeText(officialMunicipalityName(contract));
     const matchesIbge = filters.codigoMunicipioIbge && contractIbge === filters.codigoMunicipioIbge;
     const matchesName = requestedCity && contractCity && (contractCity === requestedCity || contractCity.includes(requestedCity));
-    return contractUf === filters.uf && (matchesIbge || matchesName);
+    return contractUf === filters.uf && officialSphere(contract) === "M" && (matchesIbge || matchesName);
   }
 
   return officialSphere(contract) === "F";

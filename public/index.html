@@ -147,17 +147,17 @@
         <section class="card filters">
           <div class="filters-head">
             <h3>Nova pesquisa</h3>
-            <span>Pesquise por cidade, estado ou esfera federal · publicação/atualização no PNCP</span>
+            <span>Escolha o nível de governo; a abrangência define a esfera consultada no PNCP.</span>
           </div>
           <form id="searchForm" class="filter-grid">
             <label>Abrangência
               <select id="escopo" name="escopo">
-                <option value="estado" selected>Estado (órgãos estaduais)</option>
-                <option value="cidade">Cidade</option>
-                <option value="federal">Federal</option>
+                <option value="estado" selected>Estado (governo estadual)</option>
+                <option value="cidade">Município (governo municipal)</option>
+                <option value="federal">Federal (governo federal)</option>
               </select>
             </label>
-            <label id="ufField">UFs
+            <label id="ufField">Estado (UF)
               <select id="uf" name="uf">
                 <option>AC</option><option>AL</option><option>AP</option><option>AM</option><option>BA</option><option>CE</option><option>DF</option><option>ES</option><option selected>GO</option><option>MA</option><option>MT</option><option>MS</option><option>MG</option><option>PA</option><option>PB</option><option>PR</option><option>PE</option><option>PI</option><option>RJ</option><option>RN</option><option>RS</option><option>RO</option><option>RR</option><option>SC</option><option>SP</option><option>SE</option><option>TO</option>
               </select>
@@ -202,7 +202,7 @@
             <label>Unidades
               <input name="unidade" type="search" placeholder="Nome ou código" />
             </label>
-            <label>Esferas
+            <label id="sphereField">Esfera do órgão (definida pela abrangência)
               <select id="esferaFilter" name="esfera"><option value="">Selecione</option><option value="federal">Federal</option><option value="estadual">Estadual</option><option value="municipal">Municipal</option><option value="distrital">Distrital</option><option value="todos">Todos</option></select>
             </label>
             <label>Poderes
@@ -289,25 +289,16 @@
         return Number.isNaN(parsed.getTime()) ? String(value) : parsed.toLocaleDateString('pt-BR');
       };
 
-      const sphereLabels = {
-        federal: 'Federal',
-        estadual: 'Estadual',
-        municipal: 'Municipal',
-        distrital: 'Distrital'
-      };
-
       function coverageLabel(source = {}) {
         const scope = source.escopo || scopeSelect.value;
         const uf = source.uf || ufInput.value;
         const city = source.cidade || cityInput.value || source.codigoMunicipioIbge || ibgeInput.value;
-        const sphere = source.esfera || sphereFilter.value;
         const base = scope === 'cidade'
-          ? `Cidade · ${city || uf || 'não selecionada'}`
+          ? `Município · ${city || 'não selecionado'} / ${uf || 'UF não selecionada'}`
           : scope === 'federal'
-            ? 'Federal'
-            : `Estado · ${uf || 'não selecionado'}`;
-        const sphereLabel = sphereLabels[String(sphere).toLowerCase()];
-        return sphereLabel && sphereLabel !== base ? `${base} · Esfera ${sphereLabel}` : base;
+            ? 'Governo Federal'
+            : `Governo Estadual · ${uf || 'UF não selecionada'}`;
+        return base;
       }
 
       function updateCoverageMetric(source = {}) {
@@ -318,10 +309,17 @@
         const scope = scopeSelect.value;
         const isCity = scope === 'cidade';
         const isFederal = scope === 'federal';
+        const scopeSphere = { federal: 'federal', estado: 'estadual', cidade: 'municipal' }[scope];
         ufField.classList.toggle('hidden', isFederal);
         cityField.classList.toggle('hidden', !isCity);
         ufInput.disabled = isFederal;
         cityInput.disabled = !isCity;
+        sphereFilter.value = scopeSphere;
+        sphereFilter.disabled = true;
+        if (!isCity) {
+          cityInput.value = '';
+          ibgeInput.value = '';
+        }
         if (isCity) loadMunicipios(ufInput.value);
         updateCoverageMetric();
       }
