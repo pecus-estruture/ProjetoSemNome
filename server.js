@@ -68,7 +68,7 @@ const PNCP_PRIMARY_SOURCE = env("PNCP_PRIMARY_SOURCE") === "atualizacao" ? "atua
 const PNCP_MAX_FAILED_WINDOWS = envNumber("PNCP_MAX_FAILED_WINDOWS", 1, 1);
 const PNCP_HTTP_USER_AGENT = env("PNCP_HTTP_USER_AGENT") || "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const PNCP_DOCUMENTS_ENABLED = env("PNCP_DOCUMENTS_ENABLED") !== "false";
-const PNCP_DOCUMENTS_MAX_PER_SEARCH = envNumber("PNCP_DOCUMENTS_MAX_PER_SEARCH", 40, 0);
+const PNCP_DOCUMENTS_MAX_PER_SEARCH = envNumber("PNCP_DOCUMENTS_MAX_PER_SEARCH", 120, 0);
 const PNCP_DOCUMENTS_MAX_PER_CONTRACT = envNumber("PNCP_DOCUMENTS_MAX_PER_CONTRACT", 2, 1);
 const PNCP_DOCUMENT_MAX_DOWNLOAD_BYTES = envNumber("PNCP_DOCUMENT_MAX_DOWNLOAD_BYTES", 20000000, 1000000);
 const PNCP_DOCUMENT_MAX_FILE_BYTES = envNumber("PNCP_DOCUMENT_MAX_FILE_BYTES", 30000000, 1000000);
@@ -844,18 +844,19 @@ async function extractDocumentPages(download) {
 
 function documentPriority(document) {
   const label = normalizeText([
-    firstValue(document, ["tipoDocumentoNome", "tipoDocumentoDescricao", "tipoDocumento"]),
-    firstValue(document, ["titulo", "nome", "descricao"])
+    firstValue(document, ["titulo", "nome", "descricao"]),
+    firstValue(document, ["tipoDocumentoNome", "tipoDocumentoDescricao", "tipoDocumento"])
   ].join(" "));
-  if (/edital|termo de referencia|projeto basico|estudo tecnico preliminar/.test(label)
-    && !/ata|julgamento|resultado|lances|disputa|habilitacao/.test(label)) return 0;
-  if (/ata.*(sess|preg|disput|julg)|relatorio.*(sess|julg|propost|disput|lance)|mapa.*(lance|classific)|resultado.*(julg|fornecedor|item)|julgamento.*(propost|fornecedor)|classific.*fornecedor/.test(label)) return 10;
-  if (/ata|sessao|julgamento|resultado|classific|proposta|lance|disputa|habilit|inabilit|desclassif|recurso|diligencia|adjudic|fracass/.test(label)) return 5;
+  const hasOutcomeSignal = /ata.*(sess|preg|eletron|disput|julg|contrat)|relatorio.*(sess|julg|propost|disput|lance)|mapa.*(lance|classific)|resultado.*(julg|fornecedor|item)|julgamento.*(propost|fornecedor)|classific.*fornecedor|homolog|adjudic|participantes.*propostas/.test(label);
+  if (/minuta|modelo|rascunho|termo de referencia|projeto basico|estudo tecnico preliminar|parecer juridico|matriz de risco|orcamento/.test(label) && !hasOutcomeSignal) return 0;
+  if (/edital/.test(label) && !hasOutcomeSignal) return 0;
+  if (hasOutcomeSignal) return 15;
+  if (/ata|sessao|julgamento|resultado|classific|proposta|lance|disputa|habilit|inabilit|desclassif|recurso|diligencia|fracass/.test(label)) return 5;
   return 0;
 }
 
 function documentTitle(document) {
-  return String(firstValue(document, ["tipoDocumentoNome", "tipoDocumentoDescricao", "titulo", "nome", "descricao"]) || "Documento PNCP").trim();
+  return String(firstValue(document, ["titulo", "nome", "tipoDocumentoNome", "tipoDocumentoDescricao", "descricao"]) || "Documento PNCP").trim();
 }
 
 function pageEvidenceScore(text) {
@@ -864,6 +865,7 @@ function pageEvidenceScore(text) {
   const signals = [
     [/inabilitad|desclassificad|desclassificacao|eliminad|rejeitad|inapt|recusad|desistiu|nao aceito|nao habilitad/, 8],
     [/classificacao|ordem classificatoria|segundo lugar|terceiro lugar|2o colocado|3o colocado|2a colocacao|3a colocacao/, 5],
+    [/participantes e propostas|participantes.*propostas|aceito para|declarado vencedor/, 8],
     [/cnpj|cpf|fornecedor|licitante|arrematante|proposta|lance|vencedor/, 2],
     [/ata da sessao|sessao publica|resultado por fornecedor|mapa de lances|relatorio de disputa/, 3]
   ];
@@ -877,6 +879,43 @@ function selectRelevantPages(documents) {
     .filter((page) => page.score >= 5));
   candidates.sort((a, b) => b.score - a.score || a.page - b.page);
   return candidates.slice(0, PNCP_DOCUMENT_MAX_EXCERPTS).sort((a, b) => a.documentTitle.localeCompare(b.documentTitle, "pt-BR") || a.page - b.page);
+}
+
+function extractSessionParticipants(page, items) {
+  const text = String(page?.text || "");
+  const headers = [...text.matchAll(/participantes\s+e\s+propostas/gi)];
+  const output = [];
+  for (const header of headers) {
+    const sectionStart = header.index + header[0].length;
+    const tail = text.slice(sectionStart);
+    const end = tail.search(/\b(?:lances|eventos do lote|troca de mensagens)\b/i);
+    const section = end < 0 ? tail : tail.slice(0, end);
+    const identifiers = [...section.matchAll(/(?<!\d)(\d{14}|\d{11})(?!\d)/g)];
+    const preceding = text.slice(Math.max(0, header.index - 1200), header.index);
+    const itemHeading = [...preceding.matchAll(/\b(?:item|lote)\s*(?:n[º°o.]?\s*)?(\d+)\b/gi)].at(-1);
+    let itemNumber = itemHeading?.[1] || "";
+    if (!itemNumber && items.length === 1) itemNumber = String(firstValue(items[0], ["numeroItem", "itemNumero", "numero"]) || "");
+    if (!itemNumber || !items.some((item) => String(firstValue(item, ["numeroItem", "itemNumero", "numero"]) || "") === itemNumber)) continue;
+
+    for (let index = 0; index < identifiers.length; index += 1) {
+      const match = identifiers[index];
+      const rowEnd = identifiers[index + 1]?.index ?? section.length;
+      const row = section.slice(match.index, rowEnd).replace(/\s+/g, " ").trim();
+      const remainder = row.slice(match[0].length).trim();
+      const name = remainder.split(/\s+(?=(?:n[aã]o enviado|nao enviado|n[aã]o apresentou|sem proposta|\d{2}\/\d{2}\/\d{4}|R\$\s*[\d.]))/i)[0].trim();
+      if (name.length < 3 || /^(razao social|nome|data\/hora|valor)$/i.test(name)) continue;
+      const notSubmitted = /n[aã]o enviado|n[aã]o apresentou proposta|sem proposta enviada/i.test(row);
+      const quote = row.slice(0, 700);
+      if (quote.length < 24) continue;
+      output.push({ itemNumber, supplierId: match[1], supplierName: name, quote, notSubmitted });
+    }
+  }
+  return output;
+}
+
+function sessionWinnerIds(text) {
+  const matches = [...String(text || "").matchAll(/\b(?:aceito para|declarado vencedor|adjudicado para)\b[^\d]{0,100}(\d{14}|\d{11})\b/gi)];
+  return matches.map((match) => match[1]);
 }
 
 function extractJsonObject(content) {
@@ -1014,12 +1053,50 @@ async function findDocumentLeads(contract, identity, items, itemResults, stats, 
       nome: String(firstValue(result, ["nomeRazaoSocialFornecedor", "razaoSocialFornecedor", "nomeFornecedor"]) || "").trim(),
       cnpj: cleanDigits(firstValue(result, ["niFornecedor", "cnpjFornecedor", "cpfFornecedor"]))
     })));
-  reportProgress(`Analisando ${relevantPages.length} páginas de anexos com a NVIDIA…`);
-  const candidates = await extractDocumentLosersWithNvidia(contract, relevantPages, winners);
   const itemByNumber = new Map(items.map((item) => [String(firstValue(item, ["numeroItem", "itemNumero", "numero"])), item]));
   const winnerIds = new Set(winners.filter((winner) => winner.cnpj).map((winner) => `${winner.item}|${winner.cnpj}`));
   const winnerNames = new Set(winners.filter((winner) => winner.nome).map((winner) => `${winner.item}|${normalizeText(winner.nome)}`));
   const leads = [];
+  const participantKeys = new Set();
+  let participantRows = 0;
+  for (const page of relevantPages) {
+    const participants = extractSessionParticipants(page, items);
+    participantRows += participants.length;
+    const pageWinners = items.length === 1 ? new Set(sessionWinnerIds(page.text)) : new Set();
+    for (const participant of participants) {
+      const key = `${participant.itemNumber}|${participant.supplierId}`;
+      if (participantKeys.has(key)) continue;
+      participantKeys.add(key);
+      const isWinner = winnerIds.has(key)
+        || winnerNames.has(`${participant.itemNumber}|${normalizeText(participant.supplierName)}`)
+        || pageWinners.has(participant.supplierId);
+      const hasWinnerForItem = [...winnerIds].some((winner) => winner.startsWith(`${participant.itemNumber}|`))
+        || [...winnerNames].some((winner) => winner.startsWith(`${participant.itemNumber}|`))
+        || (items.length === 1 && pageWinners.size > 0);
+      if (isWinner || !hasWinnerForItem) continue;
+
+      const item = itemByNumber.get(participant.itemNumber);
+      if (!item) continue;
+      const occurrence = participant.notSubmitted
+        ? "Participante listado na ata; a proposta consta como não enviada."
+        : "Participou com proposta registrada; outro fornecedor venceu o item.";
+      const result = {
+        nomeRazaoSocialFornecedor: participant.supplierName,
+        niFornecedor: participant.supplierId,
+        situacaoCompraItemResultadoNome: occurrence
+      };
+      const lead = toLead(contract, identity, item, result, []);
+      lead.ocorrencia = occurrence;
+      lead.resumoIA = "";
+      lead.documentoFonte = page.documentTitle;
+      lead.documentoPagina = page.page;
+      lead.evidenciaDocumento = participant.quote;
+      lead.linkDocumento = page.documentUrl;
+      leads.push(lead);
+    }
+  }
+  reportProgress(`Analisando ${relevantPages.length} páginas de anexos com a NVIDIA…`);
+  const candidates = await extractDocumentLosersWithNvidia(contract, relevantPages, winners);
   const rejectedCandidates = {};
   const rejectCandidate = (reason) => {
     rejectedCandidates[reason] = (rejectedCandidates[reason] || 0) + 1;
@@ -1084,7 +1161,7 @@ async function findDocumentLeads(contract, identity, items, itemResults, stats, 
     leads.push(lead);
   }
   stats.documentSuppliersExtracted += leads.length;
-  console.log(`[PNCP] extração documental contratação=${identity.sequencial} páginasAnalisadas=${relevantPages.length} candidatosIA=${candidates.length} leadsComEvidencia=${leads.length} descartes=${JSON.stringify(rejectedCandidates)}`);
+  console.log(`[PNCP] extração documental contratação=${identity.sequencial} páginasAnalisadas=${relevantPages.length} participantesEmAta=${participantRows} candidatosIA=${candidates.length} leadsComEvidencia=${leads.length} descartes=${JSON.stringify(rejectedCandidates)}`);
   return leads;
 }
 
