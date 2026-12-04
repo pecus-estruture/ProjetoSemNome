@@ -1013,6 +1013,10 @@ async function findDocumentLeads(contract, identity, items, itemResults, stats, 
   const winnerIds = new Set(winners.filter((winner) => winner.cnpj).map((winner) => `${winner.item}|${winner.cnpj}`));
   const winnerNames = new Set(winners.filter((winner) => winner.nome).map((winner) => `${winner.item}|${normalizeText(winner.nome)}`));
   const leads = [];
+  const rejectedCandidates = {};
+  const rejectCandidate = (reason) => {
+    rejectedCandidates[reason] = (rejectedCandidates[reason] || 0) + 1;
+  };
 
   for (const candidate of candidates) {
     const supplierName = String(firstValue(candidate, ["fornecedor", "nome", "nomeFornecedor"]) || "").trim();
@@ -1026,9 +1030,17 @@ async function findDocumentLeads(contract, identity, items, itemResults, stats, 
     const page = relevantPages.find((entry) => entry.page === pageNumber
       && (!candidate.documento || normalizeText(entry.documentTitle) === normalizeText(candidate.documento))
       && (!candidate.arquivo || normalizeText(entry.fileName) === normalizeText(candidate.arquivo)));
-    if (!supplierName || !page || quote.length < 24) continue;
-    if (!((classification === 2 || classification === 3) || isExplicitSupplierLoss(`${occurrence} ${reason} ${quote}`))) continue;
-    if (classification === 1 || (supplierId && winnerIds.has(`${itemNumber}|${supplierId}`)) || winnerNames.has(`${itemNumber}|${normalizeText(supplierName)}`)) continue;
+    if (!supplierName) { rejectCandidate("sem_fornecedor"); continue; }
+    if (!page) { rejectCandidate("pagina_ou_documento_nao_correspondente"); continue; }
+    if (quote.length < 24) { rejectCandidate("citacao_curta"); continue; }
+    if (!((classification === 2 || classification === 3) || isExplicitSupplierLoss(`${occurrence} ${reason} ${quote}`))) {
+      rejectCandidate("sem_classificacao_ou_ocorrencia_de_perda");
+      continue;
+    }
+    if (classification === 1 || (supplierId && winnerIds.has(`${itemNumber}|${supplierId}`)) || winnerNames.has(`${itemNumber}|${normalizeText(supplierName)}`)) {
+      rejectCandidate("identificado_como_vencedor");
+      continue;
+    }
 
     const pageText = normalizedEvidence(page.text);
     const normalizedQuote = normalizedEvidence(quote);
@@ -1037,12 +1049,14 @@ async function findDocumentLeads(contract, identity, items, itemResults, stats, 
     const quoteSupportsLoss = isExplicitSupplierLoss(normalizedQuote)
       || (classification === 2 && /(?:^|\s)(?:2o(?:\s|$)|2\s+(?:lugar|colocad|classific)|classificacao\s+2|segunda\s+(?:colocacao|posicao|colocada))/.test(normalizedQuote))
       || (classification === 3 && /(?:^|\s)(?:3o(?:\s|$)|3\s+(?:lugar|colocad|classific)|classificacao\s+3|terceira?\s+(?:colocacao|posicao|colocada))/.test(normalizedQuote));
-    if (!normalizedQuote || !pageText.includes(normalizedQuote) || !quoteIdentifiesSupplier || !quoteSupportsLoss) continue;
+    if (!normalizedQuote || !pageText.includes(normalizedQuote)) { rejectCandidate("citacao_nao_literal"); continue; }
+    if (!quoteIdentifiesSupplier) { rejectCandidate("citacao_nao_identifica_fornecedor"); continue; }
+    if (!quoteSupportsLoss) { rejectCandidate("citacao_nao_comprova_perda"); continue; }
     const matchesWinningSupplier = winners.some((winner) =>
       (supplierId && winner.cnpj === supplierId) || normalizeText(winner.nome) === normalizeText(supplierName));
     const winsThisItem = (supplierId && winnerIds.has(`${itemNumber}|${supplierId}`))
       || winnerNames.has(`${itemNumber}|${normalizeText(supplierName)}`);
-    if (winsThisItem || (matchesWinningSupplier && !itemNumber)) continue;
+    if (winsThisItem || (matchesWinningSupplier && !itemNumber)) { rejectCandidate("fornecedor_vencedor"); continue; }
 
     const item = itemByNumber.get(itemNumber) || { numeroItem: itemNumber, descricao: "Item citado no documento da contratação" };
     const result = {
@@ -1063,7 +1077,7 @@ async function findDocumentLeads(contract, identity, items, itemResults, stats, 
     leads.push(lead);
   }
   stats.documentSuppliersExtracted += leads.length;
-  console.log(`[PNCP] extração documental contratação=${identity.sequencial} páginasAnalisadas=${relevantPages.length} candidatosIA=${candidates.length} leadsComEvidencia=${leads.length}`);
+  console.log(`[PNCP] extração documental contratação=${identity.sequencial} páginasAnalisadas=${relevantPages.length} candidatosIA=${candidates.length} leadsComEvidencia=${leads.length} descartes=${JSON.stringify(rejectedCandidates)}`);
   return leads;
 }
 
