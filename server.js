@@ -982,12 +982,12 @@ async function findDocumentLeads(contract, identity, items, itemResults, stats, 
         stats.documentTextChars += file.chars;
         if (!file.chars) continue;
         stats.documentsWithText += 1;
-        extractedDocuments.push(...file.pages.map((page) => ({
-          ...page,
+        extractedDocuments.push({
           fileName: file.fileName,
+          pages: file.pages,
           documentTitle: title,
           documentUrl: url.toString()
-        })));
+        });
         console.log(`[PNCP] anexo lido contratação=${identity.sequencial} documento=${JSON.stringify(title)} arquivo=${JSON.stringify(file.fileName)} paginas=${file.pagesRead}/${file.pageCount} caracteres=${file.chars}`);
       }
       if (!parsed.some((file) => file.chars > 0)) stats.documentsWithoutText += 1;
