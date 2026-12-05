@@ -847,12 +847,12 @@ function documentPriority(document) {
     firstValue(document, ["titulo", "nome", "descricao"]),
     firstValue(document, ["tipoDocumentoNome", "tipoDocumentoDescricao", "tipoDocumento"])
   ].join(" "));
-  const hasOutcomeSignal = /ata.*(sess|preg|eletron|disput|julg|contrat)|relatorio.*(sess|julg|propost|disput|lance)|mapa.*(lance|classific)|resultado.*(julg|fornecedor|item)|julgamento.*(propost|fornecedor)|classific.*fornecedor|homolog|adjudic|participantes.*propostas/.test(label);
+  const hasOutcomeSignal = /ata.*(sess|preg|eletron|disput|julg|contrat)|relatorio.*(sess|julg|propost|disput|lance)|mapa.*(lance|classific)|resultado.*(julg|fornecedor|item)|julgamento.*(propost|fornecedor)|classific.*fornecedor|homolog|adjudic|participantes.*propostas|fornecedores.*participantes/.test(label);
   if (/minuta|modelo|rascunho|termo de referencia|projeto basico|estudo tecnico preliminar|parecer juridico|matriz de risco|orcamento/.test(label) && !hasOutcomeSignal) return 0;
   if (/edital/.test(label) && !hasOutcomeSignal) return 0;
   if (hasOutcomeSignal) return 15;
   if (/ata|sessao|julgamento|resultado|classific|proposta|lance|disputa|habilit|inabilit|desclassif|recurso|diligencia|fracass/.test(label)) return 5;
-  return 0;
+  return 1;
 }
 
 function documentTitle(document) {
@@ -883,7 +883,7 @@ function selectRelevantPages(documents) {
 
 function extractSessionParticipants(page, items) {
   const text = String(page?.text || "");
-  const headers = [...text.matchAll(/participantes\s+e\s+propostas/gi)];
+  const headers = [...text.matchAll(/participantes\s+(?:e\s+propostas|da\s+disputa)|fornecedores\s+participantes/gi)];
   const output = [];
   for (const header of headers) {
     const sectionStart = header.index + header[0].length;
@@ -1011,6 +1011,10 @@ async function findDocumentLeads(contract, identity, items, itemResults, stats, 
     .filter(({ priority }) => priority > 0)
     .sort((a, b) => b.priority - a.priority)
     .slice(0, Math.min(PNCP_DOCUMENTS_MAX_PER_CONTRACT, documentBudget.remaining));
+  if (!selected.length && documentList.length) {
+    const labels = documentList.slice(0, 5).map(documentTitle);
+    console.log(`[PNCP] nenhum anexo priorizado contratação=${identity.sequencial} listados=${documentList.length} titulos=${JSON.stringify(labels)}`);
+  }
   stats.relevantDocuments += selected.length;
   const extractedDocuments = [];
 
